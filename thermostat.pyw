@@ -32,7 +32,7 @@ import webbrowser
 from tkinter import ttk
 
 # Raise this when you push a change: other PCs update when GitHub has a higher number.
-__version__ = "2.0.1"
+__version__ = "2.0.3"
 
 UPDATE_REPO = "tiomiz-hub/thermostat"
 UPDATE_BRANCH = "main"
@@ -620,12 +620,13 @@ class Widget:
         # AC choice is wanted both before and during a manual period
         self.ac_row = tk.Frame(self.heat_body, bg=BG)
         self.ac_row.pack(fill="x", pady=(6, 0))
-        self.use_ac_btn = FlatButton(self.ac_row, "Naudoti AC", self.toggle_use_ac, pady=4)
-        self.use_ac_btn.pack(fill="x", padx=1)
+        self.use_ac_btn = FlatButton(self.ac_row, "☐  Naudoti AC", self.toggle_use_ac, bg=BG, fg=MUTED,
+                                     anchor="w", padx=2, pady=2)
+        self.use_ac_btn.pack(anchor="w")
         Tooltip(self.use_ac_btn, "Įjungta: dujos = norima −1°, AC šildo iki norimos.\n"
                                  "Išjungta: šildo tik dujos (užduotis = norima).")
 
-        self.override = tk.Label(self.heat_body, text="", bg=BG, fg=HEAT, font=("Segoe UI", 9),
+        self.override = tk.Label(self.heat_body, text="", bg=BG, fg=FG, font=("Segoe UI", 9),
                                  wraplength=240, justify="left")
         self.action_row = tk.Frame(self.heat_body, bg=BG)
         self.action_row.pack(fill="x", pady=(8, 0))
@@ -850,7 +851,7 @@ class Widget:
         # big number: the wanted temperature
         if self.pending_temp is None:
             t = _num(d, "temp")
-            self.setpoint.config(text=_deg(t), fg=HEAT if active else FG)
+            self.setpoint.config(text=_deg(t), fg=FG if on else MUTED)
         mode = _st(d, "mode_now")
         room_t = _num(d, "room_temp")
         self.actual.config(text=f"kambaryje {_deg(room_t)}" + (f" · {mode}" if mode not in EMPTY else ""))
@@ -871,8 +872,8 @@ class Widget:
         if has_ac:
             self.ac_row.pack(fill="x", pady=(6, 0), before=self.action_row)
             use = _st(d, "use_ac") == "on"
-            self.use_ac_btn.config(text="Naudoti AC  ✓" if use else "Naudoti AC  ✗")
-            self.use_ac_btn.set_colors(ON_COLOR if use else PANEL, "#ffffff" if use else MUTED)
+            self.use_ac_btn.config(text="☑  Naudoti AC" if use else "☐  Naudoti AC")
+            self.use_ac_btn.set_colors(BG, FG if use else MUTED)
         else:
             self.ac_row.pack_forget()
 
