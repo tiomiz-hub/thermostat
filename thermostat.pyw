@@ -1,15 +1,17 @@
-"""Always-on-top desktop widget: Siemens Synco heating (local OZW772 gateway) + Samsung AC (SmartThings).
+"""Always-on-top desktop widget for home heating, run through Home Assistant.
 
-Double-click to run. Click the room name to switch rooms; right-click for options
-(including the Room settings window with setpoints, weekly time switch and room state).
-Settings live in %APPDATA%\\ThermostatWidget\\config.json; the password is encrypted
+Heating: the room's "Rankinė temperatūra" (manual temperature) in Home Assistant. Pick the
+temperature and how long, press Įjungti; HA sets the Synco gas setpoint and the AC target, and puts
+everything back (Auto, old setpoints) when the time is up. Air conditioner: the room's HA climate entity.
+
+Double-click to run. Click the room name to switch rooms; right-click for options.
+Settings live in %APPDATA%\\ThermostatWidget\\config.json; the HA access token is encrypted
 with Windows DPAPI so only your Windows account can decrypt it.
 """
 
 import base64
 import ctypes
 import ctypes.wintypes
-import html
 import json
 import os
 import queue
@@ -26,13 +28,11 @@ import tkinter as tk
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 import webbrowser
-from html.parser import HTMLParser
 from tkinter import ttk
 
 # Raise this when you push a change: other PCs update when GitHub has a higher number.
-__version__ = "1.0.0"
+__version__ = "2.0.1"
 
 UPDATE_REPO = "tiomiz-hub/thermostat"
 UPDATE_BRANCH = "main"
@@ -40,24 +40,13 @@ UPDATE_BRANCH = "main"
 # --- Settings ---------------------------------------------------------------
 
 DEFAULTS = {
-    "host": "https://192.168.0.106",
-    "user": "Tomas",
-    "room_id": 3696,
-    "room_name": "Tomo kambarys",
-    "rooms_page": 3490,
-    "rooms": [],           # cached [[name, page id], ...] from the gateway
-    "dp_actual": 3718,     # Room state > Actual value room temp
-    "dp_setpoint": 3703,   # Room setpoints > Comfort heating setpoint (written)
-    "dp_current": 3719,    # Room state > Current room temp setpoint (what the room aims for now)
-    "dp_mode": 3698,       # Room operating mode > Preselection (Auto/Comfort/...; written)
-    "dp_mode_state": 3699,
-    "dp_mode_cause": 3700,
-    "info_room": None,     # room the dp_* ids above were looked up for
+    "ha_url": "http://192.168.0.110:8123",
+    "ha_token": None,      # long-lived access token, DPAPI-encrypted
+    "room": "tomo",        # key from ROOMS below
     "room_icons": {},      # optional {room name: image path}; otherwise icons/<room name>.png is used
     "panel_color": None,   # widget background picked from the menu (None = default dark)
-    "step": 0.5,
-    "refresh_seconds": 30,
-    "save_delay_ms": 1000,
+    "refresh_seconds": 15,
+    "save_delay_ms": 800,
     "topmost": True,
     "alpha": 0.96,
     "collapsed": {},
@@ -65,10 +54,36 @@ DEFAULTS = {
     "y": None,
 }
 
+# Rooms that have the Home Assistant "Rankinė temperatūra" controls:
+# key (HA helper prefix), name, Synco entity part, climate entity (None = no AC), AC automation switch,
+# dashboard view path.
+ROOMS = [
+    ("svetaine", "Svetainė ir virtuvė", "svetaine_virtuve", "climate.svetaines_kondicionierius",
+     "input_boolean.svetaine_kond_automatika", "svetaine"),
+    ("miegamasis", "Miegamasis", "miegamasis", "climate.bedroom_1_bedroom_air_conditioner",
+     "input_boolean.miegamasis_ac_automatika", "miegamasis"),
+    ("tomo", "Tomo kambarys", "tomo_kambarys", "climate.tomo_darbo_kambarys_room_air_conditioner",
+     "input_boolean.tomo_ac_automatika", "tomo"),
+    ("gabriele", "Gabrielės Cozy Place", "gabrieles_cozy_place",
+     "climate.gabriele_cozy_space_gabriele_air_conditioner", "input_boolean.gabriele_ac_automatika", "gabriele"),
+    ("vonia", "Vonia", "vonia", None, None, "vonia"),
+]
+ROOM_BY_KEY = {r[0]: r for r in ROOMS}
+DASHBOARD = "namu-sildymas"
+DURATIONS = ("1 h", "2 h", "4 h", "8 h", "Iki laiko")
+SLOT_AC = {"komforto": "comfort", "precomforto": "precomfort", "ekonomijos": "economy"}
+EMPTY = ("", "unknown", "unavailable", None)
+
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "ThermostatWidget")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 STARTUP_DIR = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup")
 STARTUP_FILE = os.path.join(STARTUP_DIR, "ThermostatWidget.cmd")
+
+
+def _icon_key(name):
+    """'Gabrielės Cozy Place' -> 'gabrieles_cozy_place' (accents dropped, case and spacing ignored)."""
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", "_", plain.lower()).strip("_")
 
 
 def load_config():
@@ -80,17 +95,15 @@ def load_config():
         pass
     # A saved icon list would otherwise hide icons added to DEFAULTS later; saved entries still win.
     cfg["room_icons"] = {**DEFAULTS["room_icons"], **(cfg.get("room_icons") or {})}
+    if cfg.get("room") not in ROOM_BY_KEY:
+        # settings from version 1 remember the room by its name
+        old = _icon_key(cfg.get("room_name") or "")
+        cfg["room"] = next((r[0] for r in ROOMS if _icon_key(r[1]) == old), DEFAULTS["room"])
     return cfg
 
 
 ICONS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 ICON_EXTS = (".png", ".gif")  # what tk.PhotoImage can open
-
-
-def _icon_key(name):
-    """'Gabrielės Cozy Place' -> 'gabrieles_cozy_place' (accents dropped, case and spacing ignored)."""
-    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
-    return re.sub(r"[^a-z0-9]+", "_", plain.lower()).strip("_")
 
 
 def find_room_icon(room_name):
@@ -224,596 +237,129 @@ def unprotect(token):
     return _crypt(ctypes.windll.crypt32.CryptUnprotectData, base64.b64decode(token)).decode("utf-8")
 
 
-# --- Gateway client ---------------------------------------------------------
+
+# --- Home Assistant client --------------------------------------------------
 
 class AuthError(Exception):
     pass
 
 
-class GatewayError(Exception):
+class HAError(Exception):
     pass
 
 
-class OfflineError(GatewayError):
-    """The gateway could not be reached at all (network down, timeout, wrong address)."""
-
-
-def _multipart(fields):
-    boundary = "----tw" + uuid.uuid4().hex
-    parts = []
-    for name, value in fields:
-        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
-    parts.append(f"--{boundary}--\r\n")
-    return "".join(parts).encode("utf-8"), f"multipart/form-data; boundary={boundary}"
-
-
-class _DialogFormParser(HTMLParser):
-    """Collects the controls of the gateway's <form name="dialogform"> in document order."""
-
-    def __init__(self):
-        super().__init__()
-        self.in_form = False
-        self.controls = []
-        self._select = None
-        self._option = None
-
-    def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        if tag == "form" and a.get("name") == "dialogform":
-            self.in_form = True
-        elif not self.in_form:
-            return
-        elif tag == "input":
-            self.controls.append({"tag": "input", "name": a.get("name"), "type": (a.get("type") or "text").lower(),
-                                  "value": a.get("value") or "", "checked": "checked" in a,
-                                  "disabled": "disabled" in a})
-        elif tag == "select":
-            self._select = {"tag": "select", "name": a.get("name"), "disabled": "disabled" in a,
-                            "options": [], "value": None}
-            self.controls.append(self._select)
-        elif tag == "option" and self._select is not None:
-            self._option = [a.get("value"), "", "selected" in a]
-            self._select["options"].append(self._option)
-
-    def handle_data(self, data):
-        if self._option is not None:
-            self._option[1] += data
-
-    def handle_endtag(self, tag):
-        if tag == "option":
-            self._option = None
-        elif tag == "select" and self._select is not None:
-            opts = self._select["options"]
-            for o in opts:
-                o[1] = o[1].strip()
-            chosen = [o for o in opts if o[2]] or opts[:1]
-            self._select["value"] = chosen[0][0] if chosen else ""
-            self._select = None
-        elif tag == "form":
-            self.in_form = False
-
-
-def _form_fields(controls, submit=None):
-    """What a browser would post for these controls (disabled/unchecked/buttons left out)."""
-    out = []
-    for c in controls:
-        if not c["name"] or c["disabled"]:
-            continue
-        if c["tag"] == "select":
-            out.append((c["name"], c["value"]))
-        elif c["type"] in ("button", "reset", "image"):
-            continue
-        elif c["type"] == "submit":
-            if c["name"] == submit:
-                out.append((c["name"], c["value"]))
-        elif c["type"] in ("checkbox", "radio"):
-            if c["checked"]:
-                out.append((c["name"], c["value"] or "on"))
-        else:
-            out.append((c["name"], c["value"]))
-    return out
+class OfflineError(HAError):
+    """Home Assistant could not be reached at all (network down, timeout, wrong address)."""
 
 
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 
-def normalize_day(points, dedupe=True):
-    """Mimic the site's Check: enabled points sorted by time, repeated modes dropped, then disabled ones."""
-    enabled = []
-    for t, mode, on in points:
-        if not on:
-            continue
-        m = _TIME_RE.match(t.strip())
-        if not m:
-            raise ValueError(f"Invalid time {t!r} (use HH:MM)")
-        enabled.append((f"{int(m.group(1)):02d}:{m.group(2)}", mode))
-    enabled.sort(key=lambda p: p[0])
-    kept = []
-    for t, mode in enabled:
-        if kept and kept[-1][0] == t:
-            kept[-1] = (t, mode)  # same time twice: the later entry wins
-        elif dedupe and kept and kept[-1][1] == mode:
-            continue
-        else:
-            kept.append((t, mode))
-    return kept
+class HA:
+    """Minimal Home Assistant REST API client (long-lived access token)."""
 
-
-class Gateway:
-    """Talks to the OZW772's own web pages (same calls the Siemens cloud proxies)."""
-
-    def __init__(self, host, user, password, timeout=10):
-        self.base = host.rstrip("/") + "/"
-        self.user = user
-        self.password = password
+    def __init__(self, url, token, timeout=8):
+        self.url = url.rstrip("/")
+        self.token = token
         self.timeout = timeout
-        self.session_id = None
-        # The gateway uses a self-signed certificate; we only ever talk to this one LAN host.
-        self._ctx = ssl.create_default_context()
-        self._ctx.check_hostname = False
-        self._ctx.verify_mode = ssl.CERT_NONE
+        self._ctx = ssl._create_unverified_context() if self.url.startswith("https") else None
 
-    # -- transport / session --
-
-    def _request(self, path, data=None, content_type=None):
-        req = urllib.request.Request(self.base + path, data=data)
-        if content_type:
-            req.add_header("Content-Type", content_type)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as resp:
-                return resp.read().decode("utf-8", errors="replace")
-        except OSError as e:
-            raise OfflineError(str(e)) from e
-
-    def _sid(self):
-        return urllib.parse.quote(self.session_id or "", safe="")
-
-    def login(self):
-        page = self._request("main.app")
-        m = re.search(r'name="SessionId" value="([^"]+)"', page)
-        if not m:
-            raise GatewayError("Login page not recognised")
-        self.session_id = m.group(1)
-        body, ctype = _multipart([("user", self.user), ("pwd", self.password), ("login", "Login")])
-        page = self._request(f"main.app?SessionId={self._sid()}&section=auth", body, ctype)
-        if 'id="loginform"' in page:
-            self.session_id = None
-            raise AuthError("Wrong user name or password")
-        m = re.search(r"SessionId=([0-9a-fA-F-]{20,})", page)
-        if m:
-            self.session_id = m.group(1)
-
-    def _call(self, fn, *args):
-        """Run fn with a session; log in again once if the gateway dropped it."""
-        if not self.session_id:
-            self.login()
-        try:
-            return fn(*args)
-        except AuthError as e:
-            if "Wrong" in str(e):
-                raise
-            self.login()
-            return fn(*args)
-
-    def _get(self, path):
-        text = self._request(path.replace("{sid}", self._sid()))
-        if 'id="loginform"' in text:
-            raise AuthError("Session expired")
-        return text
-
-    # -- datapoint values --
-
-    def _dp_once(self, dp_id):
-        text = self._request(f"ajax.app?SessionId={self._sid()}&service=getDp&plantItemId={dp_id}")
-        try:
-            data = json.loads(text)
-        except ValueError:
-            raise AuthError("Session expired") if "loginform" in text else GatewayError("Unexpected reply")
-        if data.get("service") != "getDp" or "value" not in data:
-            raise AuthError("Session expired")
-        return str(data["value"]).strip(), str(data.get("unit") or "").strip()
-
-    def read_text(self, dp_id):
-        """Value as the gateway shows it, plus its unit."""
-        return self._call(self._dp_once, dp_id)
-
-    def read(self, dp_id):
-        value, _ = self.read_text(dp_id)
-        m = re.search(r"-?\d+(?:[.,]\d+)?", value)
-        if not m:
-            raise GatewayError(f"No number in value {value!r}")
-        return float(m.group(0).replace(",", "."))
-
-    # -- menu pages --
-
-    def _page_once(self, page_id):
-        return self._get(f"main.app?SessionId={{sid}}&section=popcard&id={page_id}&idtype=4")
-
-    def links(self, page_id):
-        """[(name, id)] of the sub-pages linked from a menu page (navigation, not breadcrumb duplicates)."""
-        page = self._call(self._page_once, page_id)
-        seen, out = set(), []
-        for pid, name in re.findall(r'section=popcard&amp;id=(\d+)&amp;idtype=4">([^<]+)</a>', page):
-            pid, name = int(pid), html.unescape(name).strip()
-            if pid in seen or pid == page_id:
-                continue
-            seen.add(pid)
-            out.append((name, pid))
-        return out
-
-    def datapoints(self, page_id):
-        """[(name, dp id, editable)] listed on a datapoint page."""
-        page = self._call(self._page_once, page_id)
-        out = []
-        for row in page.split("<tr")[1:]:
-            m_name = re.search(r'<td class="(dp_name(?:_edit)?)"[^>]*>(.*?)</td>', row, re.S)
-            m_id = re.search(r'id="dp(\d+)"', row)
-            if m_name and m_id:
-                out.append((html.unescape(m_name.group(2)).strip(), int(m_id.group(1)),
-                            m_name.group(1) == "dp_name_edit"))
-        return out
-
-    def rooms(self, rooms_page):
-        return [(n, i) for n, i in self.links(rooms_page) if n != "Upward"]
-
-    def room_info(self, room_id):
-        """Sub-page ids of a room plus the datapoints the main widget shows."""
-        pages = dict(self.links(room_id))
-        info = {"pages": pages, "rooms_page": pages.get("Upward") or pages.get("Rooms")}
-        state = self.datapoints(pages["Room state"])
-        setpoints = [d for d in self.datapoints(pages["Room setpoints"]) if d[2]]
-        info["actual"] = next((d[1] for d in state if "actual" in d[0].lower()), state[0][1])
-        info["setpoint"] = next((d[1] for d in setpoints if "comfort" in d[0].lower()
-                                 and "pre" not in d[0].lower()), setpoints[0][1])
-        info["current"] = next((d[1] for d in state if "current" in d[0].lower()
-                                and "setpoint" in d[0].lower()), None)
-        # setpoint per mode name ("Comfort heating setpoint" -> "Comfort"), to match the mode State
-        info["mode_setpoints"] = {}
-        for name, dp, _ in setpoints:
-            word = name.split()[0] if name else ""
-            if word in BOOST_MODES:
-                info["mode_setpoints"].setdefault(word, dp)
-        modes = self.datapoints(pages["Room operating mode"])
-        info["mode"] = next((d[1] for d in modes if "preselection" in d[0].lower()),
-                            next(d[1] for d in modes if d[2]))
-        info["mode_state"] = next((d[1] for d in modes if d[0].lower() == "state"), None)
-        info["mode_cause"] = next((d[1] for d in modes if "cause" in d[0].lower()), None)
-        return info
-
-    # -- edit dialogs --
-
-    def _form_once(self, dp_id):
-        page = self._get(f"dialog.app?SessionId={{sid}}&action=new&id={dp_id}")
-        parser = _DialogFormParser()
-        parser.feed(page)
-        if not parser.controls:
-            raise GatewayError("Edit form not found")
-        title = re.search(r'control-cell-title[^"]*">([^<]+)<', page)
-        return parser.controls, (html.unescape(title.group(1)).strip() if title else "")
-
-    def _post_once(self, fields):
-        body, ctype = _multipart(fields)
-        text = self._request(f"dialog.app?SessionId={self._sid()}", body, ctype)
-        if 'id="loginform"' in text:
-            raise AuthError("Session expired")
-
-    def choice_form(self, dp_id):
-        """A pick-one datapoint (e.g. operating mode): its options [(value, label)] and current value."""
-        controls, title = self._call(self._form_once, dp_id)
-        sel = next(c for c in controls if c["tag"] == "select")
-        return {"title": title, "options": [(o[0], o[1]) for o in sel["options"]], "value": sel["value"]}
-
-    def _write_choice_once(self, dp_id, value):
-        controls, _ = self._form_once(dp_id)
-        sel = next(c for c in controls if c["tag"] == "select")
-        if value not in [o[0] for o in sel["options"]]:
-            raise ValueError(f"Option {value!r} not offered by the gateway")
-        sel["value"] = value
-        self._post_once(_form_fields(controls))
-
-    def write_choice(self, dp_id, value):
-        return self._call(self._write_choice_once, dp_id, value)
-
-    def number_form(self, dp_id):
-        controls, title = self._call(self._form_once, dp_id)
-        v = {c["name"]: c["value"] for c in controls if c["tag"] == "input"}
-        res = float(v.get("res") or 0.1)
-        return {"title": title, "min": float(v.get("min", "-1e9")), "max": float(v.get("max", "1e9")),
-                "res": res, "decimals": int(v.get("decimals") or 1), "unit": v.get("unit", ""),
-                "value": float(v.get("val") or 0)}
-
-    def _write_once(self, dp_id, value):
-        controls, _ = self._form_once(dp_id)
-        v = {c["name"]: c["value"] for c in controls if c["tag"] == "input"}
-        lo, hi = float(v.get("min", "-1e9")), float(v.get("max", "1e9"))
-        res, decimals = float(v.get("res") or 0.1), int(v.get("decimals") or 1)
-        value = min(max(round(round(value / res) * res, decimals), lo), hi)
-        for c in controls:
-            if c["name"] == "val":
-                c["value"] = f"{value:.{decimals}f}"
-        self._post_once(_form_fields(controls, submit="OK"))
-        return value
-
-    def write(self, dp_id, value):
-        """Write a numeric setpoint (clamped to the device's limits and resolution)."""
-        return self._call(self._write_once, dp_id, value)
-
-    # -- weekly time switch --
-
-    def read_schedule(self, dp_id):
-        controls, _ = self._call(self._form_once, dp_id)
-        by_name = {c["name"]: c for c in controls if c["name"]}
-        nr_days = int(by_name["NrDays"]["value"])
-        nr_points = int(by_name["NrSwitchPoints"]["value"])
-        days = [o[1] for o in by_name["FromDay"]["options"]] if "FromDay" in by_name else \
-            [f"Day {d + 1}" for d in range(nr_days)]
-        modes = [(o[0], o[1]) for o in by_name["e_0_0"]["options"]]
-        points = []
-        for d in range(nr_days):
-            day = []
-            for p in range(nr_points):
-                t, e, c = by_name[f"t_{d}_{p}"], by_name[f"e_{d}_{p}"], by_name[f"c_{d}_{p}"]
-                day.append((t["value"], e["value"], c["checked"]))
-            points.append(day)
-        return {"days": days[:nr_days], "modes": modes, "points": points,
-                "kind": int(by_name.get("Kind", {}).get("value") or 0)}
-
-    def _write_schedule_once(self, dp_id, points):
-        controls, _ = self._form_once(dp_id)
-        by_name = {c["name"]: c for c in controls if c["name"]}
-        nr_points = int(by_name["NrSwitchPoints"]["value"])
-        dedupe = int(by_name.get("Kind", {}).get("value") or 0) != 4
-        default_mode = by_name["e_0_0"]["options"][0][0]
-        for d, day in enumerate(points):
-            kept = normalize_day(day, dedupe)
-            if len(kept) > nr_points:
-                raise ValueError(f"Too many switch points on day {d + 1}")
-            for p in range(nr_points):
-                t, e, c = by_name[f"t_{d}_{p}"], by_name[f"e_{d}_{p}"], by_name[f"c_{d}_{p}"]
-                on = p < len(kept)
-                t["value"], e["value"] = kept[p] if on else ("00:00", default_mode)
-                t["disabled"] = e["disabled"] = not on
-                c["checked"] = on
-        self._post_once(_form_fields(controls))
-
-    def write_schedule(self, dp_id, points):
-        """Save the whole week; points[day][i] = (HH:MM, mode value, enabled)."""
-        return self._call(self._write_schedule_once, dp_id, points)
-
-
-# --- Boost: hold a room at the widget's temperature -------------------------
-# Synco has no "temporary override", so a boost fixes the room's operating mode and sets that
-# mode's setpoint to the wanted value. The setpoints are chained (Comfort >= Precomfort >=
-# Economy >= Protection, each one's minimum is the next one's value), so the mode is picked
-# by which range the value fits. Every setpoint touched is remembered and put back on release.
-
-BOOST_MODES = ("Comfort", "Precomfort", "Economy", "Protection")
-
-
-def _boost_dps(gw, room_id):
-    pages = dict(gw.links(room_id))
-    setpoints = {}
-    for name, dp, editable in gw.datapoints(pages["Room setpoints"]):
-        word = name.split()[0] if name else ""
-        if editable and word in BOOST_MODES and word not in setpoints:
-            setpoints[word] = dp
-    modes = gw.datapoints(pages["Room operating mode"])
-    mode_dp = next((dp for n, dp, _ in modes if "preselection" in n.lower()), next(dp for _, dp, e in modes if e))
-    return setpoints, mode_dp
-
-
-def _choice_value(gw, mode_dp, label):
-    return next(v for v, l in gw.choice_form(mode_dp)["options"] if l == label)
-
-
-def boost_room(gw, room_id, target, boost=None):
-    """Hold room_id at target. Returns the boost record (JSON-safe) needed to undo it later."""
-    setpoints, mode_dp = _boost_dps(gw, room_id)
-    if not boost or boost.get("room") != room_id:
-        # Snapshot every chained setpoint at once: values captured at different moments can be
-        # mutually impossible to restore (e.g. Comfort below Precomfort) if something else
-        # changed a setpoint in between.
-        boost = {"room": room_id, "originals": {str(dp): gw.read(dp) for dp in setpoints.values()}}
-    usable = [m for m in BOOST_MODES if m in setpoints]
-    for label in usable:
-        form = gw.number_form(setpoints[label])
-        if target >= form["min"] - 1e-6 or label == usable[-1]:
-            break
-    dp = setpoints[label]
-    boost.update(mode_dp=mode_dp, mode=label, target=gw.write(dp, target))
-    gw.write_choice(mode_dp, _choice_value(gw, mode_dp, label))
-    return boost
-
-
-def release_boost(gw, boost):
-    """Back to the time switch (Auto) with every changed setpoint restored as far as the device allows.
-
-    Returns {dp: (wanted, got)} for setpoints that could not be put back exactly (empty when all
-    stuck). That is reported, not raised: the room is on its schedule either way, and retrying an
-    impossible restore forever would leave the widget stuck in an error state.
-    """
-    gw.write_choice(boost["mode_dp"], _choice_value(gw, boost["mode_dp"], "Auto"))
-    originals = {int(dp): value for dp, value in boost.get("originals", {}).items()}
-    pending = {}
-    for _ in range(len(originals) + 1):  # chained limits can clamp a write; repeat until all stick
-        pending = {dp: v for dp, v in originals.items() if abs(gw.read(dp) - v) > 0.05}
-        if not pending:
-            return {}
-        for dp, value in sorted(pending.items(), key=lambda kv: -kv[1]):
-            gw.write(dp, value)
-    return {dp: (v, gw.read(dp)) for dp, v in pending.items() if abs(gw.read(dp) - v) > 0.05}
-
-
-# --- Samsung air conditioner (SmartThings cloud) ---------------------------
-# Ported from C:\Users\Tiomiz\SamsungACRemote\ac_remote.pyw; it keeps using that
-# widget's settings file so the existing SmartThings sign-in carries over.
-
-ST_API = "https://api.smartthings.com/v1"
-OAUTH_AUTHORIZE = "https://api.smartthings.com/oauth/authorize"
-OAUTH_TOKEN = "https://api.smartthings.com/oauth/token"
-OAUTH_SCOPE = "r:devices:* x:devices:*"
-DEFAULT_REDIRECT = "https://httpbin.org/get"
-
-AC_CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "SamsungACRemote")
-AC_CONFIG_PATH = os.path.join(AC_CONFIG_DIR, "config.json")
-
-AC_POLL_SECONDS = 30
-AC_SETPOINT_DEBOUNCE_MS = 700
-
-DEFAULT_AC_MODES = ["auto", "cool", "dry", "wind", "heat"]
-DEFAULT_FAN_MODES = ["auto", "low", "medium", "high", "turbo"]
-MODE_LABELS = {"auto": "Auto", "cool": "Cool", "dry": "Dry", "wind": "Fan", "fan": "Fan",
-               "heat": "Heat", "aIComfort": "AI"}
-FAN_LABELS = {"auto": "Auto", "low": "Low", "medium": "Med", "high": "High", "turbo": "Turbo"}
-
-
-def ac_load_config():
-    try:
-        with open(AC_CONFIG_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def ac_save_config(cfg):
-    os.makedirs(AC_CONFIG_DIR, exist_ok=True)
-    tmp = AC_CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, AC_CONFIG_PATH)
-
-
-class ApiError(Exception):
-    pass
-
-
-class SmartThingsClient:
-    """Thin SmartThings REST client. Supports a Personal Access Token or an OAuth
-    token pair (access + refresh) that is refreshed automatically."""
-
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self.lock = threading.Lock()
-
-    def _access_token(self):
-        if self.cfg.get("auth") == "oauth":
-            if time.time() > self.cfg.get("expires_at", 0) - 60:
-                self.refresh_oauth()
-            return self.cfg.get("access_token", "")
-        return self.cfg.get("pat", "")
-
-    def _token_request(self, form):
-        cid, secret = self.cfg.get("client_id", ""), self.cfg.get("client_secret", "")
-        basic = base64.b64encode(f"{cid}:{secret}".encode()).decode()
-        req = urllib.request.Request(
-            OAUTH_TOKEN,
-            data=urllib.parse.urlencode(form).encode(),
-            headers={"Authorization": f"Basic {basic}",
-                     "Content-Type": "application/x-www-form-urlencoded",
-                     "Accept": "application/json"},
-            method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=15) as r:
-                data = json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            raise ApiError(f"OAuth error {e.code}: {e.read().decode(errors='replace')[:200]}")
-        except urllib.error.URLError as e:
-            raise ApiError(f"Network error: {e.reason}")
-        self.cfg["access_token"] = data["access_token"]
-        # Each refresh returns a NEW refresh token; the old one stops working.
-        self.cfg["refresh_token"] = data.get("refresh_token", self.cfg.get("refresh_token"))
-        self.cfg["expires_at"] = time.time() + int(data.get("expires_in", 3600))
-        ac_save_config(self.cfg)
-
-    def exchange_code(self, code):
-        self._token_request({
-            "grant_type": "authorization_code",
-            "code": code,
-            "client_id": self.cfg.get("client_id", ""),
-            "redirect_uri": self.cfg.get("redirect_uri", DEFAULT_REDIRECT),
-        })
-
-    def refresh_oauth(self):
-        if not self.cfg.get("refresh_token"):
-            raise ApiError("Not signed in. Right-click → AC settings… to connect.")
-        self._token_request({
-            "grant_type": "refresh_token",
-            "refresh_token": self.cfg["refresh_token"],
-            "client_id": self.cfg.get("client_id", ""),
-        })
-
-    def _request(self, method, path, body=None, retry=True):
-        with self.lock:
-            token = self._access_token()
-        if not token:
-            raise ApiError("No token set. Right-click → AC settings…")
+    def _req(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(
-            ST_API + path, data=data, method=method,
-            headers={"Authorization": f"Bearer {token}",
-                     "Content-Type": "application/json",
-                     "Accept": "application/json"})
+        req = urllib.request.Request(self.url + path, data=data, method=method, headers={
+            "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=15) as r:
-                raw = r.read().decode()
-                return json.loads(raw) if raw else {}
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as r:
+                raw = r.read()
         except urllib.error.HTTPError as e:
-            if e.code == 401 and retry and self.cfg.get("auth") == "oauth":
-                with self.lock:
-                    self.refresh_oauth()
-                return self._request(method, path, body, retry=False)
-            if e.code == 401:
-                raise ApiError("Token rejected (401). PATs expire after 24 h - "
-                               "paste a new one or switch to OAuth.")
-            raise ApiError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:200]}")
-        except urllib.error.URLError as e:
-            raise ApiError(f"Network error: {e.reason}")
+            if e.code in (401, 403):
+                raise AuthError("Home Assistant nepriėmė rakto (neteisingas arba ištrintas)") from None
+            if e.code == 404:
+                return None
+            text = e.read().decode("utf-8", "replace").strip()
+            raise HAError(f"HA {e.code}: {text[:200]}") from None
+        except (urllib.error.URLError, OSError) as e:
+            reason = getattr(e, "reason", e)
+            raise OfflineError(str(reason)) from None
+        return json.loads(raw) if raw else None
 
-    def list_air_conditioners(self):
-        data = self._request("GET", "/devices")
-        result = []
-        for d in data.get("items", []):
-            caps = {c["id"] for comp in d.get("components", []) for c in comp.get("capabilities", [])}
-            if "airConditionerMode" in caps or "thermostatCoolingSetpoint" in caps:
-                result.append((d["deviceId"], d.get("label") or d.get("name") or d["deviceId"]))
-        return result
+    def check(self):
+        return self._req("GET", "/api/")
 
-    def get_status(self, device_id):
-        return self._request("GET", f"/devices/{device_id}/components/main/status")
+    def state(self, entity_id):
+        return self._req("GET", "/api/states/" + entity_id)
 
-    def command(self, device_id, capability, command, args=None):
-        cmd = {"component": "main", "capability": capability, "command": command}
-        if args is not None:
-            cmd["arguments"] = args
-        return self._request("POST", f"/devices/{device_id}/commands", {"commands": [cmd]})
+    def states(self, entity_ids):
+        return {e: self.state(e) for e in entity_ids if e}
 
-
-def parse_status(status):
-    """Turn the raw component status into a flat dict the UI can use."""
-
-    def val(cap, attr, default=None):
+    def call(self, domain, service, **data):
+        # Service calls can wait for the device (cloud AC, Synco), so they get a longer timeout.
+        old, self.timeout = self.timeout, max(self.timeout, 25)
         try:
-            v = status[cap][attr]["value"]
-            return default if v is None else v
-        except (KeyError, TypeError):
-            return default
+            return self._req("POST", f"/api/services/{domain}/{service}", data)
+        finally:
+            self.timeout = old
 
-    def unit(cap, attr):
-        try:
-            return status[cap][attr].get("unit") or "C"
-        except (KeyError, TypeError, AttributeError):
-            return "C"
 
-    return {
-        "power": val("switch", "switch", "off"),
-        "mode": val("airConditionerMode", "airConditionerMode"),
-        "modes": val("airConditionerMode", "supportedAcModes") or DEFAULT_AC_MODES,
-        "fan": val("airConditionerFanMode", "fanMode"),
-        "fans": val("airConditionerFanMode", "supportedAcFanModes") or DEFAULT_FAN_MODES,
-        "setpoint": val("thermostatCoolingSetpoint", "coolingSetpoint"),
-        "unit": unit("thermostatCoolingSetpoint", "coolingSetpoint"),
-        "room": val("temperatureMeasurement", "temperature"),
+def room_entities(key):
+    _, _, s, climate, ac_auto, _ = ROOM_BY_KEY[key]
+    ids = {
+        "on": f"input_boolean.{key}_rankine",
+        "temp": f"input_number.{key}_rankine_temp",
+        "dur": f"input_select.{key}_rankine_trukme",
+        "until": f"input_datetime.{key}_rankine_iki",
+        "later": f"input_boolean.{key}_rankine_su_pradzia",
+        "from": f"input_datetime.{key}_rankine_nuo",
+        "start": f"input_datetime.{key}_rankine_pradzia",
+        "end": f"input_datetime.{key}_rankine_pabaiga",
+        "backup": f"input_text.{key}_rankine_atsarga",
+        "room_temp": f"sensor.synco_{s}_temperatura",
+        "mode_now": f"sensor.synco_{s}_rezimas_dabar",
+        "outdoor": "sensor.synco_lauko_temperatura",
     }
+    if climate:
+        ids.update(use_ac=f"input_boolean.{key}_rankine_ac", climate=climate, ac_auto=ac_auto)
+    return ids
+
+
+def read_room(ha, key):
+    """Everything the widget shows for one room, as {name: state dict or None}."""
+    ids = room_entities(key)
+    got = ha.states(ids.values())
+    data = {name: got.get(eid) for name, eid in ids.items()}
+    if data.get("on") is None:
+        raise HAError("Home Assistant neturi šio kambario rankinės temperatūros valdiklių")
+    backup = (data["backup"] or {}).get("state")
+    if backup not in EMPTY:  # active: also read the setpoints that are being held
+        try:
+            slot = json.loads(backup).get("sl")
+        except ValueError:
+            slot = None
+        s = ROOM_BY_KEY[key][2]
+        if slot:
+            data["gas"] = ha.state(f"number.synco_{s}_{slot}_uzduotis")
+            if ROOM_BY_KEY[key][3] and slot in SLOT_AC:
+                data["ac_target"] = ha.state(f"input_number.{key}_ac_{SLOT_AC[slot]}")
+    return data
+
+
+def _st(data, name):
+    return (data.get(name) or {}).get("state")
+
+
+def _num(data, name):
+    try:
+        return float(_st(data, name))
+    except (TypeError, ValueError):
+        return None
+
+
+def _ts(data, name):
+    """Timestamp of an input_datetime with date (its 'timestamp' attribute is local-time based)."""
+    try:
+        return float((data.get(name) or {}).get("attributes", {}).get("timestamp"))
+    except (TypeError, ValueError):
+        return None
 
 
 # --- Look (Samsung AC remote style) -----------------------------------------
@@ -973,24 +519,36 @@ def apply_dark_ttk(root):
               selectbackground=[("readonly", PANEL)], selectforeground=[("readonly", FG)])
 
 
+
 # --- Widget -----------------------------------------------------------------
 
+def _fmt_time(ts, with_day=None):
+    t = time.localtime(ts)
+    if with_day is None:
+        with_day = time.strftime("%Y-%m-%d", t) != time.strftime("%Y-%m-%d")
+    return time.strftime("%m-%d %H:%M" if with_day else "%H:%M", t)
+
+
+def _deg(v):
+    return "--°" if v is None else f"{v:.1f}°".replace(".0°", "°")
+
+
 class Widget:
-    """One always-on-top window: heating (Synco) on top, air conditioner (SmartThings) below."""
+    """One always-on-top window: heating (HA manual temperature) on top, air conditioner below."""
 
     def __init__(self, root):
         self.root = root
         self.cfg = load_config()
         set_palette(self.cfg.get("panel_color"))  # before any widget is built
-        self.gw = None
+        self.ha = None
         self.tasks = queue.Queue()
-        self.target = None          # what the UI shows / will save
-        self.saved_target = None    # last value confirmed by the gateway
+        self.data = {}              # last read of the current room
+        self.pending_temp = None    # wanted temperature not yet sent to HA
         self.save_job = None
         self.refresh_job = None
-        self.busy_saving = False
-        self.settings_win = None
         self.color_win = None
+        self.time_win = None
+        self._icons = {}
 
         root.title("Climate")
         root.overrideredirect(True)
@@ -1015,18 +573,18 @@ class Widget:
         header.pack(fill="x")
         self.heat_dot = tk.Label(header, text="●", bg=BG, fg=MUTED, font=("Segoe UI", 10))
         self.heat_dot.pack(side="left")
-        self.title = tk.Label(header, text=self.cfg["room_name"] + "  ▾", bg=BG, fg=FG,
+        self.title = tk.Label(header, text=self._room()[1] + "  ▾", bg=BG, fg=FG,
                               font=("Segoe UI Semibold", 10), cursor="hand2")
         self.title.pack(side="left", padx=(4, 0))
         self.title.bind("<Button-1>", self._room_menu)
         self.heat_toggle = FlatButton(header, "▴", lambda: self.toggle_section("heat"), bg=BG, fg=MUTED, padx=4)
         self.heat_toggle.pack(side="right")
-        tk.Label(header, text="HEATING", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(side="right", padx=4)
+        tk.Label(header, text="ŠILDYMAS", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(side="right", padx=4)
 
         self.heat_body = tk.Frame(self.outer, bg=BG)
-        temp = tk.Frame(self.heat_body, bg=BG)
+        temp = self.temp_row = tk.Frame(self.heat_body, bg=BG)
         temp.pack(fill="x", pady=(8, 0))
-        FlatButton(temp, "−", lambda: self.nudge(-1), font=("Segoe UI", 18), width=3).pack(side="left")
+        FlatButton(temp, "−", lambda: self.nudge(-0.5), font=("Segoe UI", 18), width=3).pack(side="left")
         mid = tk.Frame(temp, bg=BG)
         mid.pack(side="left", expand=True)
         num = tk.Frame(mid, bg=BG)
@@ -1034,20 +592,52 @@ class Widget:
         self.room_icon = tk.Label(num, bg=BG)  # optional picture per room (see "room_icons")
         self.setpoint = tk.Label(num, text="--°", bg=BG, fg=FG, font=("Segoe UI Light", 30))
         self.setpoint.pack(side="left")
-        self._icons = {}
-        self._update_room_icon(self.cfg["room_name"])
-        self.actual = tk.Label(mid, text="room --°", bg=BG, fg=MUTED, font=("Segoe UI", 8))
+        self._update_room_icon(self._room()[1])
+        self.actual = tk.Label(mid, text="kambaryje --°", bg=BG, fg=MUTED, font=("Segoe UI", 8))
         self.actual.pack()
-        FlatButton(temp, "+", lambda: self.nudge(1), font=("Segoe UI", 18), width=3).pack(side="right")
-        tk.Label(self.heat_body, text="MODE", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(anchor="w", pady=(10, 2))
-        self.mode_row = tk.Frame(self.heat_body, bg=BG)
-        self.mode_row.pack(fill="x")
-        self.mode_btns = {}
-        self.mode_tips = {}
-        self.status = tk.Label(self.heat_body, text="connecting…", bg=BG, fg=MUTED, font=("Segoe UI", 8),
+        FlatButton(temp, "+", lambda: self.nudge(0.5), font=("Segoe UI", 18), width=3).pack(side="right")
+
+        # settings for the next (or current) manual period
+        self.setup = tk.Frame(self.heat_body, bg=BG)
+        self.setup.pack(fill="x")
+        tk.Label(self.setup, text="TRUKMĖ", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(anchor="w", pady=(10, 2))
+        self.dur_row = tk.Frame(self.setup, bg=BG)
+        self.dur_row.pack(fill="x")
+        self.dur_btns = {}
+        for i, d in enumerate(DURATIONS):
+            text = "Iki…" if d == "Iki laiko" else d
+            b = FlatButton(self.dur_row, text, lambda d=d: self.set_duration(d), pady=4)
+            b.grid(row=0, column=i, sticky="ew", padx=1)
+            self.dur_row.columnconfigure(i, weight=1, uniform="d")
+            self.dur_btns[d] = b
+        self.opt_row = tk.Frame(self.setup, bg=BG)
+        self.opt_row.pack(fill="x", pady=(6, 0))
+        self.later_btn = FlatButton(self.opt_row, "Pradėti dabar", self.pick_start, pady=4)
+        self.later_btn.grid(row=0, column=0, sticky="ew", padx=1)
+        self.opt_row.columnconfigure(0, weight=1, uniform="o")
+        Tooltip(self.later_btn, "Kada įsijungti: dabar arba nuo pasirinkto laiko")
+
+        # AC choice is wanted both before and during a manual period
+        self.ac_row = tk.Frame(self.heat_body, bg=BG)
+        self.ac_row.pack(fill="x", pady=(6, 0))
+        self.use_ac_btn = FlatButton(self.ac_row, "Naudoti AC", self.toggle_use_ac, pady=4)
+        self.use_ac_btn.pack(fill="x", padx=1)
+        Tooltip(self.use_ac_btn, "Įjungta: dujos = norima −1°, AC šildo iki norimos.\n"
+                                 "Išjungta: šildo tik dujos (užduotis = norima).")
+
+        self.override = tk.Label(self.heat_body, text="", bg=BG, fg=HEAT, font=("Segoe UI", 9),
+                                 wraplength=240, justify="left")
+        self.action_row = tk.Frame(self.heat_body, bg=BG)
+        self.action_row.pack(fill="x", pady=(8, 0))
+        self.start_btn = FlatButton(self.action_row, "▶  Įjungti", self.start_manual, bg=ACCENT, fg="#ffffff",
+                                    font=("Segoe UI Semibold", 10), pady=6)
+        self.extend_btn = FlatButton(self.action_row, "+1 h", self.extend, font=("Segoe UI Semibold", 10), pady=6)
+        self.stop_btn = FlatButton(self.action_row, "■  Baigti", self.stop_manual, font=("Segoe UI Semibold", 10),
+                                   pady=6)
+        self.status = tk.Label(self.heat_body, text="jungiamasi…", bg=BG, fg=MUTED, font=("Segoe UI", 8),
                                wraplength=240, justify="left")
         self.status.pack(anchor="w", pady=(6, 0))
-        self._build_mode_buttons()
+        self._show_action(False)
         self.heat_header = header
 
         tk.Frame(self.outer, bg=BORDER, height=1).pack(fill="x", pady=10)
@@ -1055,13 +645,12 @@ class Widget:
         self.ac = ACSection(self, self.outer)
 
         for w in (self.outer, header, self.heat_dot, self.heat_body, temp, mid, num, self.room_icon, self.setpoint,
-                  self.actual, self.status, self.ac.header, self.ac.dot):
+                  self.actual, self.status, self.override, self.ac.header, self.ac.dot):
             w.bind("<ButtonPress-1>", self._drag_start, add="+")
             w.bind("<B1-Motion>", self._drag_move, add="+")
             w.bind("<ButtonRelease-1>", self._drag_end, add="+")
         root.bind_all("<Button-3>", self._menu)
-        root.protocol("WM_DELETE_WINDOW", self.quit_app)          # Alt+F4
-        root.protocol("WM_SAVE_YOURSELF", self._on_session_end)   # Windows shutdown / sign-out
+        root.protocol("WM_DELETE_WINDOW", self.quit_app)
 
         collapsed = self.cfg.get("collapsed", {})
         self._set_section("heat", not collapsed.get("heat"))
@@ -1069,6 +658,9 @@ class Widget:
 
         threading.Thread(target=self._worker, daemon=True).start()
         root.after(50, self._start)
+
+    def _room(self):
+        return ROOM_BY_KEY[self.cfg["room"]]
 
     # -- sections --
 
@@ -1101,60 +693,89 @@ class Widget:
             except RuntimeError:  # main loop already gone
                 return
 
-    def run(self, fn, done):
-        self.tasks.put((fn, done))
+    def run(self, fn, done=None):
+        self.tasks.put((fn, done or self._after_action))
+
+    def _after_action(self, _, err):
+        if err:
+            self._show_error(err)
+            return
+        self.root.after(1500, self.refresh)  # HA scripts need a moment
+
+    def call(self, domain, service, **data):
+        """Call an HA service in the background, then refresh."""
+        if not self.ha:
+            return
+        ha = self.ha
+        self.status.config(text="Siunčiama…", fg=MUTED)
+        self.run(lambda: ha.call(domain, service, **data))
+
+    def run_script(self, name):
+        """Start an HA script without waiting for it: writing to Synco can take up to a minute."""
+        self.call("script", "turn_on", entity_id=f"script.{name}", variables={"raktas": self.cfg["room"]})
 
     # -- login --
 
     def _start(self):
-        token = self.cfg.get("password")
+        token = self.cfg.get("ha_token")
         if not token:
-            self._ask_password()
+            self._ask_login()
             return
         try:
-            password = unprotect(token)
+            self.ha = HA(self.cfg["ha_url"], unprotect(token))
         except OSError:
-            self._ask_password("Saved password could not be read.")
+            self._ask_login("Išsaugoto rakto nepavyko perskaityti.")
             return
-        self.gw = Gateway(self.cfg["host"], self.cfg["user"], password)
         self._after_login()
 
     def _after_login(self):
-        if self.cfg.get("boost"):  # last session ended without restoring (crash, power cut, offline)
-            self.status.config(text="Returning room to its schedule (left from last session)…", fg=MUTED)
-            self._release_async()
+        if self.cfg.pop("boost", None):  # version 1 held a room itself and did not get to undo it
+            save_config(self.cfg)
+            self.status.config(text="Ankstesnė versija paliko kambarį su savo temperatūra – "
+                                    "patikrink jo režimą HA (turi būti Auto).", fg=WARN)
         self.refresh()
+        self.ac.refresh_from(self.data)
 
-    def _ask_password(self, message=""):
+    def _ask_login(self, message=""):
         win = tk.Toplevel(self.root, bg=BG)
-        win.title("Thermostat login")
+        win.title("Home Assistant prisijungimas")
         win.attributes("-topmost", True)
         win.resizable(False, False)
         body = tk.Frame(win, bg=BG, padx=14, pady=12)
         body.pack()
         lbl = dict(bg=BG, fg=FG, font=("Segoe UI", 9))
-        ent = dict(bg=PANEL, fg=FG, insertbackground=FG, relief="flat", width=24)
-        tk.Label(body, text=f"Thermostat gateway {self.cfg['host']}", **lbl).grid(row=0, column=0, columnspan=2, sticky="w")
-        tk.Label(body, text="User", **lbl).grid(row=1, column=0, sticky="w", pady=(8, 0))
-        user = tk.Entry(body, **ent)
-        user.insert(0, self.cfg["user"])
-        user.grid(row=1, column=1, pady=(8, 0), ipady=3)
-        tk.Label(body, text="Password", **lbl).grid(row=2, column=0, sticky="w", pady=(4, 0))
-        pwd = tk.Entry(body, show="•", **ent)
-        pwd.grid(row=2, column=1, pady=(4, 0), ipady=3)
-        info = tk.Label(body, text=message, bg=BG, fg=WARN, font=("Segoe UI", 8))
-        info.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        ok = FlatButton(body, "Log in", None, bg=ACCENT, fg="#ffffff", padx=16, pady=4)
-        ok.grid(row=4, column=1, sticky="e", pady=(6, 0))
+        ent = dict(bg=PANEL, fg=FG, insertbackground=FG, relief="flat", width=44)
+        tk.Label(body, text="Home Assistant adresas", **lbl).grid(row=0, column=0, sticky="w")
+        url = tk.Entry(body, **ent)
+        url.insert(0, self.cfg["ha_url"])
+        url.grid(row=1, column=0, pady=(2, 0), ipady=3, sticky="ew")
+        tk.Label(body, text="Ilgalaikis prieigos raktas (Long-lived access token)", **lbl).grid(
+            row=2, column=0, sticky="w", pady=(8, 0))
+        tok = tk.Entry(body, show="•", **ent)
+        tok.grid(row=3, column=0, pady=(2, 0), ipady=3, sticky="ew")
+        tk.Label(body, text="HA: tavo profilis → Security → Long-lived access tokens → Create token.\n"
+                            "Nukopijuok jį čia (raktas saugomas užšifruotas tik šiam Windows vartotojui).",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 8), justify="left").grid(row=4, column=0, sticky="w", pady=(4, 0))
+        info = tk.Label(body, text=message, bg=BG, fg=WARN, font=("Segoe UI", 8), wraplength=320, justify="left")
+        info.grid(row=5, column=0, sticky="w", pady=(6, 0))
+        btns = tk.Frame(body, bg=BG)
+        btns.grid(row=6, column=0, sticky="ew", pady=(6, 0))
+        FlatButton(btns, "Atidaryti HA profilį", lambda: webbrowser.open(
+            url.get().strip().rstrip("/") + "/profile/security"), padx=10, pady=4).pack(side="left")
+        ok = FlatButton(btns, "Prisijungti", None, bg=ACCENT, fg="#ffffff", padx=16, pady=4)
+        ok.pack(side="right")
         busy = [False]
 
         def submit(_=None):
             if busy[0]:
                 return
-            u, p = user.get().strip(), pwd.get()
-            gw = Gateway(self.cfg["host"], u, p)
+            u, t = url.get().strip().rstrip("/"), tok.get().strip()
+            if not t:
+                info.config(text="Įklijuok raktą.", fg=WARN)
+                return
+            ha = HA(u, t)
             busy[0] = True
-            info.config(text="Checking…", fg=MUTED)
+            info.config(text="Tikrinama…", fg=MUTED)
 
             def done(_, err):
                 busy[0] = False
@@ -1163,68 +784,43 @@ class Widget:
                 if err:
                     info.config(text=str(err), fg=WARN)
                     return
-                self.cfg["user"], self.cfg["password"] = u, protect(p)
+                self.cfg["ha_url"], self.cfg["ha_token"] = u, protect(t)
                 save_config(self.cfg)
-                self.gw = gw
+                self.ha = ha
                 win.destroy()
                 self._after_login()
 
-            self.run(gw.login, done)
+            self.run(ha.check, done)
 
         ok._command = submit
-        pwd.bind("<Return>", submit)
+        tok.bind("<Return>", submit)
         win.protocol("WM_DELETE_WINDOW", win.destroy)
-        pwd.focus_set()
+        tok.focus_set()
 
     # -- rooms --
 
     def _room_menu(self, e):
-        if not self.gw:
-            return
-        if self.cfg["rooms"]:
-            self._show_room_menu(e.x_root, e.y_root)
-            # refresh the cached list quietly so renamed/added rooms show up next time
-            self.run(lambda: self.gw.rooms(self.cfg["rooms_page"]), self._on_rooms)
-            return
-        self.status.config(text="loading rooms…", fg=MUTED)
-        x, y = e.x_root, e.y_root
-        self.run(lambda: self.gw.rooms(self.cfg["rooms_page"]),
-                 lambda r, err: (self._on_rooms(r, err), err or self._show_room_menu(x, y)))
-
-    def _on_rooms(self, rooms, err):
-        if err:
-            self._show_error(err)
-            return
-        self.cfg["rooms"] = [list(r) for r in rooms]
-        save_config(self.cfg)
-
-    def _show_room_menu(self, x, y):
         m = self._new_menu()
-        m.selected = tk.IntVar(m, self.cfg["room_id"])  # kept on the menu so it isn't garbage-collected
-        for name, rid in self.cfg["rooms"]:
-            m.add_radiobutton(label=name, value=rid, variable=m.selected,
-                              command=lambda n=name, r=rid: self.select_room(n, r))
-        m.tk_popup(x, y)
+        m.selected = tk.StringVar(m, self.cfg["room"])  # kept on the menu so it isn't garbage-collected
+        for key, name, *_ in ROOMS:
+            m.add_radiobutton(label=name, value=key, variable=m.selected, command=lambda k=key: self.select_room(k))
+        m.tk_popup(e.x_root, e.y_root)
 
-    def select_room(self, name, room_id):
+    def select_room(self, key):
         if self.save_job:  # don't send a pending change to the wrong room
             self.root.after_cancel(self.save_job)
             self.save_job = None
+        self.pending_temp = None
+        self.cfg["room"] = key
+        save_config(self.cfg)
+        name = self._room()[1]
         self.title.config(text=name + "  ▾")
         self._update_room_icon(name)
-        self.actual.config(text="room --°")
-        self.target = None
+        self.data = {}
         self.setpoint.config(text="--°", fg=FG)
-        self._show_now(None)
-        self._highlight_mode(None)
-        self.status.config(text="loading room…", fg=MUTED)
-        self._release_async()  # a boosted room goes back to its schedule before we leave it
-        # Remember the choice right away (even if the widget is closed a moment later);
-        # info_room=None makes the next refresh look up this room's datapoint ids.
-        self.cfg.update(room_id=room_id, room_name=name, info_room=None)
-        save_config(self.cfg)
-        if self.settings_win and self.settings_win.winfo_exists():
-            self.settings_win.destroy()
+        self.actual.config(text="kambaryje --°")
+        self.status.config(text="kraunama…", fg=MUTED)
+        self.ac.room_changed()
         self.refresh()
 
     # -- reading --
@@ -1233,132 +829,224 @@ class Widget:
         if self.refresh_job:
             self.root.after_cancel(self.refresh_job)
         self.refresh_job = self.root.after(self.cfg["refresh_seconds"] * 1000, self.refresh)
-        if not self.gw:
+        if not self.ha:
             return
-        gw, room, cfg = self.gw, self.cfg["room_id"], dict(self.cfg)
-
-        def fetch():
-            info = None
-            if cfg.get("info_room") != room or not cfg.get("dp_mode_setpoints"):  # ids not looked up yet
-                info = gw.room_info(room)
-                cfg.update(self._info_cfg(room, info))
-            text = lambda key: gw.read_text(cfg[key])[0] if cfg.get(key) else ""
-            data = {"actual": gw.read(cfg["dp_actual"]), "mode": text("dp_mode"),
-                    "state": text("dp_mode_state"), "cause": text("dp_mode_cause")}
-            # The thermostat's own "Current room temp setpoint" lags minutes behind mode changes,
-            # so the target shown is the setpoint of the mode the room is in right now. The
-            # reported value (then the Comfort setpoint) is only a fallback for other states.
-            mode_dp = cfg["dp_mode_setpoints"].get(data["state"])
-            fallback = cfg.get("dp_current") or cfg["dp_setpoint"]
-            data["current"] = gw.read(mode_dp or fallback)
-            return room, info, data
-
-        self.run(fetch, self._on_read)
-
-    @staticmethod
-    def _info_cfg(room, info):
-        cfg = {"dp_actual": info["actual"], "dp_setpoint": info["setpoint"], "dp_current": info["current"],
-               "dp_mode": info["mode"], "dp_mode_state": info["mode_state"],
-               "dp_mode_cause": info["mode_cause"], "dp_mode_setpoints": info["mode_setpoints"],
-               "info_room": room}
-        if info.get("rooms_page"):
-            cfg["rooms_page"] = info["rooms_page"]
-        return cfg
+        ha, key = self.ha, self.cfg["room"]
+        self.run(lambda: (key, read_room(ha, key)), self._on_read)
 
     def _on_read(self, result, err):
         if err:
             self._show_error(err)
             return
-        room, info, d = result
-        if room != self.cfg["room_id"]:
+        key, d = result
+        if key != self.cfg["room"]:
             return  # answer for a room we already switched away from
-        if info:
-            self.cfg.update(self._info_cfg(room, info))
-            save_config(self.cfg)
+        self.data = d
         self.heat_dot.config(fg=HEAT)
-        boost = self._boost()
-        if boost:
-            aim, source = boost["target"], "Custom"
+        on = _st(d, "on") == "on"
+        active = _st(d, "backup") not in EMPTY
+        now = time.time()
+
+        # big number: the wanted temperature
+        if self.pending_temp is None:
+            t = _num(d, "temp")
+            self.setpoint.config(text=_deg(t), fg=HEAT if active else FG)
+        mode = _st(d, "mode_now")
+        room_t = _num(d, "room_temp")
+        self.actual.config(text=f"kambaryje {_deg(room_t)}" + (f" · {mode}" if mode not in EMPTY else ""))
+
+        # duration / start
+        dur = _st(d, "dur")
+        for name, b in self.dur_btns.items():
+            b.set_colors(ACCENT if name == dur else PANEL, "#ffffff" if name == dur else FG)
+        until = (_st(d, "until") or "")[:5]
+        self.dur_btns["Iki laiko"].config(text=f"Iki {until}" if dur == "Iki laiko" and until else "Iki…")
+        later = _st(d, "later") == "on"
+        start_at = (_st(d, "from") or "")[:5]
+        self.later_btn.config(text=f"Pradėti nuo {start_at}" if later else "Pradėti dabar")
+        self.later_btn.set_colors(ACCENT if later else PANEL, "#ffffff" if later else FG)
+
+        # AC choice
+        has_ac = "use_ac" in d
+        if has_ac:
+            self.ac_row.pack(fill="x", pady=(6, 0), before=self.action_row)
+            use = _st(d, "use_ac") == "on"
+            self.use_ac_btn.config(text="Naudoti AC  ✓" if use else "Naudoti AC  ✗")
+            self.use_ac_btn.set_colors(ON_COLOR if use else PANEL, "#ffffff" if use else MUTED)
         else:
-            aim = d["current"]
-            source = "Schedule" if d["mode"] == "Auto" else f"{d['mode']} (fixed)"
-        self.actual.config(text=f"{source} · room {d['actual']:.1f}°")
-        self.saved_target = aim
-        if self.save_job is None and not self.busy_saving:
-            self.target = aim
-            self._show_target()
-        self._highlight_mode("Custom" if boost else ("Auto" if d["mode"] == "Auto" else None))
-        self._show_now(d, boost)
-        self.status.config(text="Updated " + time.strftime("%H:%M:%S"), fg=MUTED)
+            self.ac_row.pack_forget()
 
-    # -- boost (hold the room at the widget's temperature until exit/shutdown) --
-
-    def _boost(self):
-        boost = self.cfg.get("boost")
-        return boost if boost and boost.get("room") == self.cfg["room_id"] else None
-
-    def _release_async(self):
-        boost = self.cfg.get("boost")
-        if not boost or not self.gw:
-            return
-        gw, record = self.gw, json.loads(json.dumps(boost))
-        self.run(lambda: release_boost(gw, record), self._on_released)
-
-    def _on_released(self, left, err):
-        if err:
-            self._show_error(err, prefix="Could not return room to schedule: ")
-            return
-        self.cfg.pop("boost", None)
-        save_config(self.cfg)
-        self._block_shutdown(False)
-        if left:
-            kept = ", ".join(f"{got:.1f}° (wanted {wanted:.1f}°)" for wanted, got in left.values())
-            self.status.config(text=f"Back on schedule; a setpoint the thermostat wouldn't accept stays at {kept}",
-                               fg=WARN)
-
-    def _block_shutdown(self, on):
-        """While a boost is active, ask Windows to give us a moment at shutdown (shows a reason if slow)."""
-        try:
-            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-            if on:
-                ctypes.windll.user32.ShutdownBlockReasonCreate(hwnd, ctypes.c_wchar_p("Returning heating to its schedule"))
+        # running / scheduled / off
+        self._show_action(on)
+        if on:
+            self.setup.pack_forget()
+            start, end = _ts(d, "start"), _ts(d, "end")
+            t = _num(d, "temp")
+            if active and end:
+                left = max(0, int((end - now) // 60))
+                line = f"🔥 {_deg(t)} iki {_fmt_time(end)}  (liko {left // 60} h {left % 60:02d} min)"
+                parts = []
+                gas = _num(d, "gas")
+                if gas is not None:
+                    parts.append(f"dujos {_deg(gas)}")
+                if has_ac:
+                    parts.append(f"AC {_deg(_num(d, 'ac_target'))}" if _st(d, "use_ac") == "on" else "AC nenaudojamas")
+                if parts:
+                    line += "\n" + " · ".join(parts)
+            elif start and start > now:
+                line = f"⏰ Suplanuota: {_deg(t)} nuo {_fmt_time(start)} iki {_fmt_time(end) if end else '?'}"
             else:
-                ctypes.windll.user32.ShutdownBlockReasonDestroy(hwnd)
-        except Exception:
-            pass
+                line = "Įjungiama…"
+            self.override.config(text=line)
+            self.override.pack(anchor="w", pady=(8, 0), before=self.action_row)
+        else:
+            self.override.pack_forget()
+            self.setup.pack(fill="x", after=self.temp_row)
+        self.status.config(text="Atnaujinta " + time.strftime("%H:%M:%S"), fg=MUTED)
+        self.ac.refresh_from(d)
 
-    def _on_session_end(self):
-        """Windows is shutting down / signing out: restore synchronously, the process won't get another chance."""
-        boost = self.cfg.get("boost")
-        if not boost or not self.gw:
+    def _show_action(self, on):
+        for b in (self.start_btn, self.extend_btn, self.stop_btn):
+            b.grid_forget()
+        for i in range(2):
+            self.action_row.columnconfigure(i, weight=0, uniform="")
+        if on:
+            self.extend_btn.grid(row=0, column=0, sticky="ew", padx=1)
+            self.stop_btn.grid(row=0, column=1, sticky="ew", padx=1)
+            for i in range(2):
+                self.action_row.columnconfigure(i, weight=1, uniform="a")
+        else:
+            self.start_btn.grid(row=0, column=0, columnspan=2, sticky="ew", padx=1)
+            self.action_row.columnconfigure(0, weight=1)
+
+    # -- actions --
+
+    def nudge(self, delta):
+        if not self.ha or not self.data:
             return
-        try:
-            release_boost(Gateway(self.cfg["host"], self.cfg["user"], self.gw.password, timeout=5), boost)
-            self.cfg.pop("boost", None)
-            save_config(self.cfg)
-        except Exception:
-            pass  # stays recorded; restored on next start
+        base = self.pending_temp if self.pending_temp is not None else _num(self.data, "temp")
+        if base is None:
+            return
+        self.pending_temp = min(max(round((base + delta) * 2) / 2, 15.0), 25.0)
+        self.setpoint.config(text=_deg(self.pending_temp), fg=ACCENT)
+        if self.save_job:
+            self.root.after_cancel(self.save_job)
+        self.save_job = self.root.after(self.cfg["save_delay_ms"], self._save_temp)
+
+    def _save_temp(self):
+        self.save_job = None
+        value, self.pending_temp = self.pending_temp, None
+        if value is None:
+            return
+        if self.data.get("temp"):  # show (and build further +/- on) the sent value until HA confirms it
+            self.data["temp"] = dict(self.data["temp"], state=str(value))
+        self.call("input_number", "set_value", entity_id=room_entities(self.cfg["room"])["temp"], value=value)
+
+    def set_duration(self, dur):
+        ids = room_entities(self.cfg["room"])
+        if dur == "Iki laiko":
+            self._ask_time("Iki kada?", (_st(self.data, "until") or "17:00")[:5],
+                           lambda hhmm: self._set_until(ids, hhmm))
+            return
+        self.call("input_select", "select_option", entity_id=ids["dur"], option=dur)
+
+    def _set_until(self, ids, hhmm):
+        ha = self.ha
+
+        def work():
+            ha.call("input_datetime", "set_datetime", entity_id=ids["until"], time=hhmm + ":00")
+            ha.call("input_select", "select_option", entity_id=ids["dur"], option="Iki laiko")
+        self.run(work)
+
+    def pick_start(self):
+        ids = room_entities(self.cfg["room"])
+        self._ask_time("Pradėti nuo", (_st(self.data, "from") or "08:00")[:5],
+                       lambda hhmm: self._set_start(ids, hhmm), now_option=lambda: self.call(
+                           "input_boolean", "turn_off", entity_id=ids["later"]))
+
+    def _set_start(self, ids, hhmm):
+        ha = self.ha
+
+        def work():
+            ha.call("input_datetime", "set_datetime", entity_id=ids["from"], time=hhmm + ":00")
+            ha.call("input_boolean", "turn_on", entity_id=ids["later"])
+        self.run(work)
+
+    def toggle_use_ac(self):
+        ids = room_entities(self.cfg["room"])
+        if "use_ac" in ids:
+            self.call("input_boolean", "toggle", entity_id=ids["use_ac"])
+
+    def _flush_temp_then(self, fn):
+        """A temperature still waiting for its debounce goes to HA first."""
+        if self.save_job:
+            self.root.after_cancel(self.save_job)
+            self._save_temp()
+        fn()
+
+    def start_manual(self):
+        self._flush_temp_then(lambda: self.run_script("rankine_ijungti"))
+
+    def extend(self):
+        self.run_script("rankine_pratesti")
+
+    def stop_manual(self):
+        self.run_script("rankine_baigti")
+
+    def _ask_time(self, title, initial, on_ok, now_option=None):
+        if self.time_win and self.time_win.winfo_exists():
+            self.time_win.destroy()
+        win = self.time_win = tk.Toplevel(self.root, bg=BG)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        body = tk.Frame(win, bg=BG, padx=10, pady=8, highlightthickness=1, highlightbackground=BORDER)
+        body.pack()
+        tk.Label(body, text=title, bg=BG, fg=FG, font=("Segoe UI", 9)).grid(row=0, column=0, columnspan=3, sticky="w")
+        var = tk.StringVar(value=initial)
+        ent = tk.Entry(body, textvariable=var, width=7, bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
+                       font=("Segoe UI", 12), justify="center")
+        ent.grid(row=1, column=0, pady=(4, 0), ipady=2)
+        msg = tk.Label(body, text="HH:MM", bg=BG, fg=MUTED, font=("Segoe UI", 8))
+        msg.grid(row=2, column=0, columnspan=3, sticky="w")
+
+        def ok(_=None):
+            m = _TIME_RE.match(var.get().strip())
+            if not m:
+                msg.config(text="Laikas formatu HH:MM", fg=WARN)
+                return
+            win.destroy()
+            on_ok(f"{int(m.group(1)):02d}:{m.group(2)}")
+
+        FlatButton(body, "OK", ok, bg=ACCENT, fg="#ffffff", padx=10, pady=2).grid(row=1, column=1, padx=(6, 0),
+                                                                                  pady=(4, 0))
+        if now_option:
+            FlatButton(body, "Dabar", lambda: (win.destroy(), now_option()), padx=8, pady=2).grid(
+                row=1, column=2, padx=(4, 0), pady=(4, 0))
+        FlatButton(body, "✕", win.destroy, bg=BG, fg=MUTED, padx=4).grid(row=0, column=2, sticky="e")
+        ent.bind("<Return>", ok)
+        ent.bind("<Escape>", lambda e: win.destroy())
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + 12
+        y = self.root.winfo_rooty() + self.setup.winfo_y() + 40
+        win.geometry(f"+{x}+{y}")
+        ent.focus_set()
+        ent.select_range(0, "end")
+
+    def _show_error(self, err, prefix=""):
+        self.heat_dot.config(fg=OFF_COLOR)
+        if isinstance(err, AuthError):
+            self.ha = None
+            self.status.config(text="Prisijungimas nepavyko", fg=WARN)
+            self._ask_login(str(err))
+            return
+        if isinstance(err, OfflineError):
+            text = f"Neprisijungta: Home Assistant nepasiekiamas ({err})"
+        else:
+            text = str(err) if isinstance(err, HAError) else f"{type(err).__name__}: {err}"
+        self.status.config(text=prefix + text, fg=WARN)
 
     def quit_app(self):
-        if getattr(self, "_closing", False):
-            return
-        self._closing = True
-        if not (self.cfg.get("boost") and self.gw):
-            self.root.destroy()
-            return
-        self.status.config(text="Returning room to its schedule…", fg=MUTED)
-        gw, record = self.gw, json.loads(json.dumps(self.cfg["boost"]))
-
-        def done(_, err):
-            if not err:
-                self.cfg.pop("boost", None)
-                save_config(self.cfg)
-            self._destroy_once()
-
-        self.run(lambda: release_boost(gw, record), done)
-        self.root.after(15000, self._destroy_once)  # gateway unreachable: give up, restore on next start
-
-    def _destroy_once(self):
+        # nothing to undo here: Home Assistant ends the manual period on its own
         try:
             self.root.destroy()
         except tk.TclError:
@@ -1384,133 +1072,6 @@ class Widget:
         else:
             self.room_icon.pack_forget()
 
-    # -- operating mode --
-
-    # Auto = the room follows its time switch. Custom = the widget holds the room at the
-    # temperature shown (a boost), until Auto is picked, the widget exits or Windows shuts down.
-
-    def _build_mode_buttons(self):
-        self.mode_btns = {}
-        for i, label in enumerate(("Auto", "Custom")):
-            b = FlatButton(self.mode_row, label, lambda l=label: self.set_mode(l), pady=4)
-            b.grid(row=0, column=i, sticky="ew", padx=1)
-            self.mode_row.columnconfigure(i, weight=1, uniform="m")
-            self.mode_btns[label] = b
-            self.mode_tips[label] = Tooltip(b)
-        self._show_now(None)
-
-    def _highlight_mode(self, label, color=ACCENT):
-        for name, b in self.mode_btns.items():
-            b.set_colors(color if name == label else PANEL)
-
-    def _show_now(self, d, boost=None):
-        """What the room is doing, shown as the tooltips of the Auto and Custom buttons."""
-        auto, custom = "Follow the room's weekly schedule", "Hold the room at the temperature shown"
-        if boost:
-            custom = f"Holding {boost['target']:.1f}° (room fixed on {boost['mode']})"
-            auto = "Return the room to its schedule"
-        elif d and d["state"]:
-            aim = f" · aiming {d['current']:.1f}°" if d["current"] is not None else ""
-            if d["mode"] == "Auto":
-                auto = f"Now {d['state']}{aim} ({(d['cause'] or 'time switch').lower()})"
-            else:
-                auto = (f"Now {d['state']}{aim}\nFixed on {d['mode']}: time switch not used\n"
-                        "Click to return the room to its schedule")
-        self.mode_tips["Auto"].text = auto
-        self.mode_tips["Custom"].text = custom
-
-    def set_mode(self, label):
-        if not self.gw:
-            return
-        if self.save_job:
-            self.root.after_cancel(self.save_job)
-            self.save_job = None
-        if label == "Custom":
-            if self.target is not None:
-                self._save(force=True)  # hold the temperature currently shown
-            return
-        self._highlight_mode("Auto", color=HEAT)  # orange until the gateway confirms
-        self.status.config(text="Returning to schedule…", fg=MUTED)
-        gw, dp = self.gw, self.cfg["dp_mode"]
-        boost = self._boost()
-        record = json.loads(json.dumps(boost)) if boost else None
-        released = []
-
-        def work():
-            if record:  # ends the boost: setpoints restored, room back on Auto
-                release_boost(gw, record)
-                released.append(True)
-            else:       # room was fixed on a mode by other means
-                gw.write_choice(dp, _choice_value(gw, dp, "Auto"))
-
-        def done(_, err):
-            if released:
-                self._on_released(None, None)
-            if err:
-                self._show_error(err, prefix="Save failed: ")
-                return
-            self.refresh()
-
-        self.run(work, done)
-
-    # -- writing --
-
-    def nudge(self, direction):
-        if self.target is None or not self.gw:
-            return
-        self.target = round(self.target + direction * self.cfg["step"], 1)
-        self.target = min(max(self.target, 5.0), 35.0)
-        self._show_target(pending=True)
-        self._highlight_mode("Custom", color=HEAT)  # changing the temperature switches to Custom
-        if self.save_job:
-            self.root.after_cancel(self.save_job)
-        self.save_job = self.root.after(self.cfg["save_delay_ms"], self._save)
-
-    def _save(self, force=False):
-        self.save_job = None
-        if self.target == self.saved_target and not force:
-            self._show_target()
-            self.refresh()  # back where it was: show the real mode again
-            return
-        self._highlight_mode("Custom", color=HEAT)
-        self.busy_saving = True
-        self.status.config(text="Saving…", fg=MUTED)
-        gw, room, value = self.gw, self.cfg["room_id"], self.target
-        boost = self._boost()
-        record = json.loads(json.dumps(boost)) if boost else None
-        self.run(lambda: boost_room(gw, room, value, record), self._on_saved)
-
-    def _on_saved(self, boost, err):
-        self.busy_saving = False
-        if err:
-            self._show_error(err, prefix="Save failed: ")
-            return
-        self.cfg["boost"] = boost
-        save_config(self.cfg)
-        self._block_shutdown(True)
-        self.saved_target = boost["target"]
-        if self.save_job is None:
-            self.target = boost["target"]
-            self._show_target()
-        self.status.config(text="Saved " + time.strftime("%H:%M:%S"), fg=MUTED)
-        self.refresh()
-
-    def _show_target(self, pending=False):
-        self.setpoint.config(text=f"{self.target:.1f}°", fg=ACCENT if pending else FG)
-
-    def _show_error(self, err, prefix=""):
-        self.heat_dot.config(fg=OFF_COLOR)
-        if isinstance(err, AuthError) and "Wrong" in str(err):
-            self.gw = None
-            self.status.config(text="Login failed", fg=WARN)
-            self._ask_password(str(err))
-            return
-        if isinstance(err, OfflineError):
-            text = f"Offline: thermostat gateway not reachable ({err})"
-        else:
-            text = f"{type(err).__name__}: {err}" if not isinstance(err, GatewayError) else f"Thermostat error: {err}"
-        self.status.config(text=prefix + text, fg=WARN)
-
     # -- window handling --
 
     def _drag_start(self, e):
@@ -1530,35 +1091,27 @@ class Widget:
 
     def _menu(self, e):
         if e.widget.winfo_toplevel() is not self.root:
-            return  # right-clicks inside settings/login windows
+            return  # right-clicks inside other windows
         m = self._new_menu()
-        m.add_command(label="Room settings…", command=self.open_settings)
-        m.add_command(label="AC settings…", command=self.ac.open_settings)
-        m.add_command(label="Refresh now", command=lambda: (self.refresh(), self.ac.refresh()))
+        m.add_command(label="Atidaryti kambarį Home Assistant", command=lambda: webbrowser.open(
+            f"{self.cfg['ha_url'].rstrip('/')}/{DASHBOARD}/{self._room()[5]}"))
+        m.add_command(label="Atnaujinti dabar", command=self.refresh)
         m.add_separator()
-        m.add_command(label="Change thermostat login…", command=self._ask_password)
+        m.add_command(label="Pakeisti HA prisijungimą…", command=self._ask_login)
         self.startup_var.set(os.path.exists(STARTUP_FILE))
-        m.add_checkbutton(label="Start with Windows", variable=self.startup_var, command=self._toggle_startup)
-        m.add_checkbutton(label="Always on top", variable=self.topmost_var, command=self._toggle_topmost)
+        m.add_checkbutton(label="Paleisti kartu su Windows", variable=self.startup_var, command=self._toggle_startup)
+        m.add_checkbutton(label="Visada viršuje", variable=self.topmost_var, command=self._toggle_topmost)
         opacity = self._new_menu()
         for pct in (100, 96, 90, 80, 70, 60):
             opacity.add_radiobutton(label=f"{pct} %", value=pct / 100, variable=self.alpha_var,
                                     command=self._set_alpha)
-        m.add_cascade(label="Opacity", menu=opacity)
-        m.add_command(label="Panel color…", command=self.pick_panel_color)
+        m.add_cascade(label="Permatomumas", menu=opacity)
+        m.add_command(label="Fono spalva…", command=self.pick_panel_color)
         if self.cfg.get("panel_color"):
-            m.add_command(label="Default panel color", command=lambda: self.set_panel_color(None))
+            m.add_command(label="Numatyta fono spalva", command=lambda: self.set_panel_color(None))
         m.add_separator()
-        m.add_command(label="Exit", command=self.quit_app)
+        m.add_command(label="Uždaryti", command=self.quit_app)
         m.tk_popup(e.x_root, e.y_root)
-
-    def open_settings(self):
-        if not self.gw:
-            return
-        if self.settings_win and self.settings_win.winfo_exists():
-            self.settings_win.lift()
-            return
-        self.settings_win = RoomSettings(self)
 
     def _toggle_startup(self):
         if not self.startup_var.get():
@@ -1573,9 +1126,6 @@ class Widget:
         self.cfg["topmost"] = self.topmost_var.get()
         save_config(self.cfg)
         self.root.attributes("-topmost", self.cfg["topmost"])
-        for win in (self.settings_win, self.ac.settings):
-            if win and win.winfo_exists():
-                win.attributes("-topmost", self.cfg["topmost"])
 
     def pick_panel_color(self):
         if self.color_win and self.color_win.winfo_exists():
@@ -1715,38 +1265,44 @@ class PanelColorPicker(tk.Toplevel):
         self.destroy()
 
 
+
+# --- Air conditioner (Home Assistant climate entity of the current room) ----
+
+AC_SETPOINT_DEBOUNCE_MS = 700
+HVAC_LABELS = {"heat": "Heat", "cool": "Cool", "dry": "Dry", "fan_only": "Fan", "auto": "Auto", "heat_cool": "Auto"}
+FAN_LABELS = {"auto": "Auto", "low": "Low", "medium": "Med", "middle": "Med", "high": "High", "turbo": "Turbo",
+              "quiet": "Quiet"}
+
+
 class ACSection:
-    """The Samsung air conditioner part of the widget."""
+    """The room's air conditioner, controlled through its Home Assistant climate entity."""
 
     def __init__(self, app, parent):
         self.app = app
         self.root = app.root
-        self.cfg = ac_load_config()
-        self.client = SmartThingsClient(self.cfg)
-        self.ac_state = {}
+        self.state = None
         self.pending_setpoint = None
         self.setpoint_job = None
-        self.poll_job = None
-        self.settings = None
 
         self.header = tk.Frame(parent, bg=BG)
         self.header.pack(fill="x")
         self.dot = tk.Label(self.header, text="●", bg=BG, fg=MUTED, font=("Segoe UI", 10))
         self.dot.pack(side="left")
-        self.name_lbl = tk.Label(self.header, text=self._title(), bg=BG, fg=FG,
-                                 font=("Segoe UI Semibold", 10), cursor="hand2")
+        self.name_lbl = tk.Label(self.header, text="Kondicionierius", bg=BG, fg=FG, font=("Segoe UI Semibold", 10))
         self.name_lbl.pack(side="left", padx=(4, 0))
-        self.name_lbl.bind("<Button-1>", self._device_menu)
         self.toggle = FlatButton(self.header, "▴", lambda: app.toggle_section("ac"), bg=BG, fg=MUTED, padx=4)
         self.toggle.pack(side="right")
         tk.Label(self.header, text="AIR CON", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(side="right", padx=4)
 
         self.body = tk.Frame(parent, bg=BG)
-        self.power_btn = FlatButton(self.body, "⏻  Power", self.toggle_power, bg=PANEL,
+        self.none_lbl = tk.Label(self.body, text="Šiame kambaryje kondicionieriaus nėra.", bg=BG, fg=MUTED,
+                                 font=("Segoe UI", 8))
+        self.controls = tk.Frame(self.body, bg=BG)
+        self.power_btn = FlatButton(self.controls, "⏻  Power", self.toggle_power, bg=PANEL,
                                     font=("Segoe UI Semibold", 11), pady=8)
         self.power_btn.pack(fill="x", pady=(10, 8))
 
-        temp = tk.Frame(self.body, bg=BG)
+        temp = tk.Frame(self.controls, bg=BG)
         temp.pack(fill="x")
         FlatButton(temp, "−", lambda: self.change_setpoint(-1), font=("Segoe UI", 18), width=3).pack(side="left")
         mid = tk.Frame(temp, bg=BG)
@@ -1757,606 +1313,130 @@ class ACSection:
         self.room_lbl.pack()
         FlatButton(temp, "+", lambda: self.change_setpoint(1), font=("Segoe UI", 18), width=3).pack(side="right")
 
-        tk.Label(self.body, text="MODE", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(anchor="w", pady=(10, 2))
-        self.mode_row = tk.Frame(self.body, bg=BG)
+        tk.Label(self.controls, text="MODE", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(anchor="w", pady=(10, 2))
+        self.mode_row = tk.Frame(self.controls, bg=BG)
         self.mode_row.pack(fill="x")
-        tk.Label(self.body, text="FAN", bg=BG, fg=MUTED, font=("Segoe UI", 7)).pack(anchor="w", pady=(8, 2))
-        self.fan_row = tk.Frame(self.body, bg=BG)
+        self.fan_title = tk.Label(self.controls, text="FAN", bg=BG, fg=MUTED, font=("Segoe UI", 7))
+        self.fan_title.pack(anchor="w", pady=(8, 2))
+        self.fan_row = tk.Frame(self.controls, bg=BG)
         self.fan_row.pack(fill="x")
-
-        self.status_lbl = tk.Label(self.body, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8),
-                                   wraplength=240, justify="left")
-        self.status_lbl.pack(anchor="w", pady=(10, 0))
-
+        self.note_lbl = tk.Label(self.controls, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8),
+                                 wraplength=240, justify="left")
+        self.note_lbl.pack(anchor="w", pady=(8, 0))
         self.mode_btns = {}
         self.fan_btns = {}
-        self._rebuild_choice_rows(DEFAULT_AC_MODES, DEFAULT_FAN_MODES)
-        self.root.after(100, self.refresh)
+        self.room_changed()
 
-    def _configured(self):
-        has_auth = self.cfg.get("pat") or self.cfg.get("refresh_token")
-        return bool(has_auth and self.cfg.get("device_id"))
+    def _climate(self):
+        return self.app._room()[3]
 
-    def _title(self):
-        return self.cfg.get("device_name", "Air conditioner") + "  ▾"
-
-    # ---- choosing the air conditioner
-
-    def _device_menu(self, e):
-        if not (self.cfg.get("pat") or self.cfg.get("refresh_token")):
-            self.open_settings()
-            return
-        x, y = e.x_root, e.y_root
-        if self.cfg.get("devices"):
-            self._show_device_menu(x, y)
-            # refresh the cached list quietly so newly added units show up next time
-            self._run(self.client.list_air_conditioners, self._store_devices, busy=self.status_lbl.cget("text"))
-            return
-        self._run(self.client.list_air_conditioners,
-                  lambda devs: (self._store_devices(devs), self._show_device_menu(x, y)),
-                  busy="Looking for air conditioners…")
-
-    def _store_devices(self, devs):
-        self.cfg["devices"] = [list(d) for d in devs]
-        ac_save_config(self.cfg)
-        if self.status_lbl.cget("text") == "Looking for air conditioners…":
-            self.set_status(f"Found {len(devs)} air conditioner(s).")
-
-    def _show_device_menu(self, x, y):
-        m = self.app._new_menu()
-        m.selected = tk.StringVar(m, self.cfg.get("device_id", ""))  # kept on the menu so it isn't garbage-collected
-        for dev_id, name in self.cfg.get("devices", []):
-            m.add_radiobutton(label=name, value=dev_id, variable=m.selected,
-                              command=lambda d=dev_id, n=name: self.select_device(d, n))
-        if not self.cfg.get("devices"):
-            m.add_command(label="No air conditioners found", state="disabled")
-        m.tk_popup(x, y)
-
-    def select_device(self, dev_id, name):
+    def room_changed(self):
         if self.setpoint_job:  # don't send a pending change to the wrong unit
             self.root.after_cancel(self.setpoint_job)
             self.setpoint_job = None
         self.pending_setpoint = None
-        self.cfg["device_id"], self.cfg["device_name"] = dev_id, name
-        ac_save_config(self.cfg)
-        self.ac_state = {}
-        self.name_lbl.config(text=self._title())
+        self.state = None
         self.dot.config(fg=MUTED)
-        self.power_btn.set_colors(PANEL)
-        self.power_btn.config(text="⏻  Power")
-        self.setpoint_lbl.config(text="--°")
-        self.room_lbl.config(text="Room --°")
-        for b in list(self.mode_btns.values()) + list(self.fan_btns.values()):
-            b.set_colors(PANEL)
-        self.refresh()
+        if self._climate():
+            self.none_lbl.pack_forget()
+            self.controls.pack(fill="x")
+            self.power_btn.set_colors(PANEL)
+            self.power_btn.config(text="⏻  Power")
+            self.setpoint_lbl.config(text="--°")
+            self.room_lbl.config(text="Room --°")
+        else:
+            self.controls.pack_forget()
+            self.none_lbl.pack(anchor="w", pady=(8, 0))
 
-    def _rebuild_choice_rows(self, modes, fans):
-        if list(self.mode_btns) == list(modes) and list(self.fan_btns) == list(fans):
+    def _rebuild(self, row, store, items, labels, send):
+        if list(store) == list(items):
             return
-        for row, items, store, labels, cap, cmd in (
-                (self.mode_row, modes, self.mode_btns, MODE_LABELS, "airConditionerMode", "setAirConditionerMode"),
-                (self.fan_row, fans, self.fan_btns, FAN_LABELS, "airConditionerFanMode", "setFanMode")):
-            for w in row.winfo_children():
-                w.destroy()
-            store.clear()
-            for i, m in enumerate(items):
-                b = FlatButton(row, labels.get(m, m.capitalize()),
-                               lambda m=m, cap=cap, cmd=cmd: self.send(cap, cmd, [m]), pady=4)
-                b.grid(row=0, column=i, sticky="ew", padx=1)
-                row.columnconfigure(i, weight=1, uniform="c")
-                store[m] = b
+        for w in row.winfo_children():
+            w.destroy()
+        store.clear()
+        for i, m in enumerate(items):
+            b = FlatButton(row, labels.get(m, m.replace("_", " ").capitalize()), lambda m=m: send(m), pady=4)
+            b.grid(row=0, column=i, sticky="ew", padx=1)
+            row.columnconfigure(i, weight=1, uniform="c")
+            store[m] = b
 
-    # ---- background work
-
-    def _run(self, fn, on_ok=None, busy="Working…"):
-        self.set_status(busy)
-
-        def worker():
-            try:
-                result = fn()
-            except ApiError as e:
-                self.root.after(0, lambda: self._on_error(str(e)))
-            except Exception as e:  # keep the widget alive on unexpected errors
-                self.root.after(0, lambda: self._on_error(f"{type(e).__name__}: {e}"))
-            else:
-                self.root.after(0, lambda: on_ok(result) if on_ok else None)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_error(self, msg):
-        self.dot.config(fg=OFF_COLOR)
-        self.set_status(msg)
-
-    def set_status(self, text):
-        self.status_lbl.config(text=text)
+    def refresh_from(self, data):
+        """Show the climate state read together with the heating data."""
+        if not self._climate():
+            return
+        st = (data or {}).get("climate")
+        if not st:
+            return
+        self.state = st
+        a = st.get("attributes", {})
+        self.name_lbl.config(text=a.get("friendly_name") or "Kondicionierius")
+        on = st.get("state") not in ("off", "unavailable", "unknown")
+        self.dot.config(fg=ACCENT if st.get("state") != "unavailable" else OFF_COLOR)
+        self.power_btn.set_colors(ON_COLOR if on else PANEL, "#ffffff" if on else FG)
+        self.power_btn.config(text="⏻  On" if on else "⏻  Off")
+        sp = self.pending_setpoint if self.pending_setpoint is not None else a.get("temperature")
+        self.setpoint_lbl.config(text=f"{sp:g}°" if isinstance(sp, (int, float)) else "--°")
+        cur = a.get("current_temperature")
+        self.room_lbl.config(text=f"Room {cur:g}°" if isinstance(cur, (int, float)) else "Room --°")
+        modes = [m for m in a.get("hvac_modes", []) if m != "off"]
+        self._rebuild(self.mode_row, self.mode_btns, modes, HVAC_LABELS, self.set_mode)
+        for m, b in self.mode_btns.items():
+            b.set_colors(ACCENT if m == st.get("state") else PANEL)
+        fans = a.get("fan_modes") or []
+        self._rebuild(self.fan_row, self.fan_btns, fans, FAN_LABELS, self.set_fan)
+        if fans:
+            self.fan_title.pack(anchor="w", pady=(8, 2), before=self.fan_row)
+            self.fan_row.pack(fill="x", before=self.note_lbl)
+        else:
+            self.fan_title.pack_forget()
+            self.fan_row.pack_forget()
+        for m, b in self.fan_btns.items():
+            b.set_colors(ACCENT if m == a.get("fan_mode") else PANEL)
+        auto = _st(data, "ac_auto") == "on"
+        self.note_lbl.config(text="AC valdo HA automatika – rankiniai pakeitimai gali būti perrašyti."
+                             if auto else "")
 
     # ---- actions
 
-    def refresh(self, schedule=True):
-        if schedule:
-            if self.poll_job:
-                self.root.after_cancel(self.poll_job)
-            self.poll_job = self.root.after(AC_POLL_SECONDS * 1000, self.refresh)
-        if not self._configured():
-            self.set_status("Not set up yet - right-click → AC settings…")
-            return
-        dev = self.cfg["device_id"]
-        self._run(lambda: (dev, parse_status(self.client.get_status(dev))), self._apply_state, busy="Updating…")
-
-    def _apply_state(self, result):
-        dev, st = result
-        if dev != self.cfg.get("device_id"):
-            return  # answer for a unit we already switched away from
-        self.ac_state = st
-        self.dot.config(fg=ACCENT)
-        on = st["power"] == "on"
-        self.power_btn.set_colors(ON_COLOR if on else PANEL, "#ffffff" if on else FG)
-        self.power_btn.config(text="⏻  On" if on else "⏻  Off")
-        u = "°F" if st["unit"] == "F" else "°"
-        sp = self.pending_setpoint if self.pending_setpoint is not None else st["setpoint"]
-        self.setpoint_lbl.config(text=f"{sp:g}{u}" if sp is not None else f"--{u}")
-        self.room_lbl.config(text=f"Room {st['room']:g}{u}" if st["room"] is not None else "Room --")
-        self._rebuild_choice_rows(st["modes"], st["fans"])
-        for m, b in self.mode_btns.items():
-            b.set_colors(ACCENT if m == st["mode"] else PANEL)
-        for m, b in self.fan_btns.items():
-            b.set_colors(ACCENT if m == st["fan"] else PANEL)
-        self.set_status(time.strftime("Updated %H:%M:%S"))
-
-    def send(self, capability, command, args=None):
-        if not self._configured():
-            self.open_settings()
-            return
-        dev = self.cfg["device_id"]
-
-        def do():
-            self.client.command(dev, capability, command, args)
-            time.sleep(1.5)  # give the AC a moment before reading back the state
-            return dev, parse_status(self.client.get_status(dev))
-
-        self._run(do, self._apply_state, busy="Sending…")
+    def _call(self, service, **data):
+        self.app.call("climate", service, entity_id=self._climate(), **data)
 
     def toggle_power(self):
-        on = self.ac_state.get("power") == "on"
-        self.send("switch", "off" if on else "on")
-
-    def change_setpoint(self, delta):
-        base = self.pending_setpoint if self.pending_setpoint is not None else self.ac_state.get("setpoint")
-        if base is None:
+        if not self.state:
             return
-        lo, hi = (60, 86) if self.ac_state.get("unit") == "F" else (16, 30)
-        self.pending_setpoint = max(lo, min(hi, base + delta))
-        u = "°F" if self.ac_state.get("unit") == "F" else "°"
-        self.setpoint_lbl.config(text=f"{self.pending_setpoint:g}{u}")
+        if self.state.get("state") == "off":
+            modes = self.state.get("attributes", {}).get("hvac_modes", [])
+            self._call("set_hvac_mode", hvac_mode="heat" if "heat" in modes else next(
+                (m for m in modes if m != "off"), "heat"))
+        else:
+            self._call("turn_off")
+
+    def set_mode(self, mode):
+        self._call("set_hvac_mode", hvac_mode=mode)
+
+    def set_fan(self, fan):
+        self._call("set_fan_mode", fan_mode=fan)
+
+    def change_setpoint(self, direction):
+        if not self.state:
+            return
+        a = self.state.get("attributes", {})
+        base = self.pending_setpoint if self.pending_setpoint is not None else a.get("temperature")
+        if not isinstance(base, (int, float)):
+            return
+        step = a.get("target_temp_step") or 1
+        lo, hi = a.get("min_temp", 16), a.get("max_temp", 30)
+        self.pending_setpoint = max(lo, min(hi, round((base + direction * step) / step) * step))
+        self.setpoint_lbl.config(text=f"{self.pending_setpoint:g}°")
         if self.setpoint_job:
             self.root.after_cancel(self.setpoint_job)
         self.setpoint_job = self.root.after(AC_SETPOINT_DEBOUNCE_MS, self._commit_setpoint)
 
     def _commit_setpoint(self):
         self.setpoint_job = None
-        value = self.pending_setpoint
-        self.pending_setpoint = None
-        self.send("thermostatCoolingSetpoint", "setCoolingSetpoint", [value])
-
-    def open_settings(self):
-        if self.settings and self.settings.winfo_exists():
-            self.settings.lift()
-            return
-        self.settings = ACSettingsDialog(self)
-
-
-class ACSettingsDialog(tk.Toplevel):
-    def __init__(self, section):
-        super().__init__(section.root)
-        self.app = section
-        cfg = section.cfg
-        self.title("Air conditioner settings")
-        self.configure(bg=BG, padx=14, pady=12)
-        self.attributes("-topmost", bool(section.app.cfg["topmost"]))
-        self.resizable(False, False)
-
-        self.auth = tk.StringVar(value=cfg.get("auth", "pat"))
-        self.pat = tk.StringVar(value=cfg.get("pat", ""))
-        self.client_id = tk.StringVar(value=cfg.get("client_id", ""))
-        self.client_secret = tk.StringVar(value=cfg.get("client_secret", ""))
-        self.redirect = tk.StringVar(value=cfg.get("redirect_uri", DEFAULT_REDIRECT))
-        self.code = tk.StringVar()
-        self.devices = []
-
-        def label(parent, text, small=False):
-            tk.Label(parent, text=text, bg=BG, fg=MUTED if small else FG, justify="left",
-                     font=("Segoe UI", 8 if small else 9), wraplength=380).pack(anchor="w", pady=(6, 1))
-
-        def entry(parent, var, show=None):
-            e = tk.Entry(parent, textvariable=var, bg=PANEL, fg=FG, insertbackground=FG,
-                         relief="flat", width=52, show=show)
-            e.pack(fill="x", ipady=3)
-            return e
-
-        tk.Label(self, text="1. Sign-in method", bg=BG, fg=FG,
-                 font=("Segoe UI Semibold", 10)).pack(anchor="w")
-        radios = tk.Frame(self, bg=BG)
-        radios.pack(anchor="w")
-        for value, text in (("pat", "Personal access token (simple, expires every 24 h)"),
-                            ("oauth", "OAuth app (one-time setup, stays signed in)")):
-            tk.Radiobutton(radios, text=text, value=value, variable=self.auth, command=self._toggle,
-                           bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
-                           activeforeground=FG).pack(anchor="w")
-
-        self.pat_frame = tk.Frame(self, bg=BG)
-        label(self.pat_frame, "Create a token at account.smartthings.com/tokens with the "
-                              "Devices: List, See and Control scopes, then paste it here.", small=True)
-        entry(self.pat_frame, self.pat, show="•")
-        FlatButton(self.pat_frame, "Open token page", lambda: webbrowser.open(
-            "https://account.smartthings.com/tokens"), pady=3).pack(anchor="w", pady=4)
-
-        self.oauth_frame = tk.Frame(self, bg=BG)
-        label(self.oauth_frame, "Create an OAuth-In app once with the SmartThings CLI (see the "
-                                "SamsungACRemote README), then enter its client ID and secret.", small=True)
-        label(self.oauth_frame, "Client ID")
-        entry(self.oauth_frame, self.client_id)
-        label(self.oauth_frame, "Client secret")
-        entry(self.oauth_frame, self.client_secret, show="•")
-        label(self.oauth_frame, "Redirect URI (must match the app)")
-        entry(self.oauth_frame, self.redirect)
-        FlatButton(self.oauth_frame, "Open Samsung sign-in page", self._open_authorize,
-                   pady=3).pack(anchor="w", pady=4)
-        label(self.oauth_frame, "After approving, paste the code (or the whole URL you landed on):",
-              small=True)
-        entry(self.oauth_frame, self.code)
-        self.oauth_state = tk.Label(self.oauth_frame, bg=BG, fg=MUTED, font=("Segoe UI", 8),
-                                    text="Signed in ✓" if cfg.get("refresh_token") else "Not signed in")
-        self.oauth_state.pack(anchor="w", pady=2)
-        FlatButton(self.oauth_frame, "Connect", self._connect_oauth, pady=3).pack(anchor="w")
-
-        self.sep = tk.Label(self, text="2. Air conditioner", bg=BG, fg=FG,
-                            font=("Segoe UI Semibold", 10))
-        self.dev_frame = tk.Frame(self, bg=BG)
-        self.dev_combo = ttk.Combobox(self.dev_frame, state="readonly", width=40)
-        current = cfg.get("device_name")
-        if current:
-            self.dev_combo.set(current)
-        self.dev_combo.pack(side="left", fill="x", expand=True)
-        FlatButton(self.dev_frame, "Find devices", self._load_devices, padx=8, pady=3).pack(
-            side="left", padx=(6, 0))
-
-        self.bottom = tk.Frame(self, bg=BG)
-        self.msg = tk.Label(self.bottom, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8),
-                            wraplength=380, justify="left")
-        self.msg.pack(anchor="w", pady=4)
-        btns = tk.Frame(self.bottom, bg=BG)
-        btns.pack(fill="x")
-        FlatButton(btns, "Save", self._save, bg=ACCENT, fg="#ffffff", padx=16, pady=4).pack(side="right")
-        FlatButton(btns, "Cancel", self.destroy, padx=12, pady=4).pack(side="right", padx=6)
-
-        self._toggle()
-
-    def _toggle(self):
-        for w in (self.pat_frame, self.oauth_frame, self.sep, self.dev_frame, self.bottom):
-            w.pack_forget()
-        (self.pat_frame if self.auth.get() == "pat" else self.oauth_frame).pack(fill="x")
-        self.sep.pack(anchor="w", pady=(14, 2))
-        self.dev_frame.pack(fill="x")
-        self.bottom.pack(fill="x", pady=(12, 0))
-
-    def _apply_auth_fields(self):
-        cfg = self.app.cfg
-        cfg["auth"] = self.auth.get()
-        cfg["pat"] = self.pat.get().strip()
-        cfg["client_id"] = self.client_id.get().strip()
-        cfg["client_secret"] = self.client_secret.get().strip()
-        cfg["redirect_uri"] = self.redirect.get().strip() or DEFAULT_REDIRECT
-
-    def _open_authorize(self):
-        self._apply_auth_fields()
-        cfg = self.app.cfg
-        if not cfg["client_id"]:
-            self.msg.config(text="Enter the client ID first.")
-            return
-        q = urllib.parse.urlencode({"client_id": cfg["client_id"], "response_type": "code",
-                                    "redirect_uri": cfg["redirect_uri"], "scope": OAUTH_SCOPE})
-        webbrowser.open(f"{OAUTH_AUTHORIZE}?{q}")
-
-    def _connect_oauth(self):
-        self._apply_auth_fields()
-        raw = self.code.get().strip()
-        if "code=" in raw:
-            raw = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query).get("code", [""])[0]
-        if not raw:
-            self.msg.config(text="Paste the code first.")
-            return
-        self.msg.config(text="Connecting…")
-
-        def worker():
-            try:
-                self.app.client.exchange_code(raw)
-                self.after(0, lambda: (self.oauth_state.config(text="Signed in ✓"),
-                                       self.msg.config(text="Signed in. Now click Find devices.")))
-            except ApiError as e:
-                self.after(0, lambda: self.msg.config(text=str(e)))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _load_devices(self):
-        self._apply_auth_fields()
-        self.msg.config(text="Looking for air conditioners…")
-
-        def worker():
-            try:
-                devs = self.app.client.list_air_conditioners()
-            except ApiError as e:
-                self.after(0, lambda: self.msg.config(text=str(e)))
-                return
-            self.after(0, lambda: self._show_devices(devs))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _show_devices(self, devs):
-        self.devices = devs
-        self.dev_combo["values"] = [name for _, name in devs]
-        if devs:
-            self.dev_combo.current(0)
-            self.msg.config(text=f"Found {len(devs)} air conditioner(s).")
-        else:
-            self.msg.config(text="No air conditioners found on this account.")
-
-    def _save(self):
-        self._apply_auth_fields()
-        cfg = self.app.cfg
-        idx = self.dev_combo.current()
-        if idx >= 0 and self.devices:
-            cfg["device_id"], cfg["device_name"] = self.devices[idx]
-        if self.devices:
-            cfg["devices"] = [list(d) for d in self.devices]
-        ac_save_config(cfg)
-        self.app.name_lbl.config(text=self.app._title())
-        self.destroy()
-        self.app.refresh()
-
-
-# --- Room settings window ---------------------------------------------------
-
-class RoomSettings(tk.Toplevel):
-    """Setpoints, weekly time switch and room state for the widget's current room."""
-
-    STATE_REFRESH_MS = 10000
-
-    def __init__(self, widget):
-        super().__init__(widget.root)
-        self.w = widget
-        self.gw = widget.gw
-        self.room_id = widget.cfg["room_id"]
-        self.title(f"{widget.cfg['room_name']} – room settings")
-        self.attributes("-topmost", bool(widget.cfg["topmost"]))
-        self.resizable(False, False)
-
-        self.tabs = ttk.Notebook(self)
-        self.tabs.pack(padx=8, pady=8)
-        self.sp_tab = ttk.Frame(self.tabs, padding=10)
-        self.ts_tab = ttk.Frame(self.tabs, padding=10)
-        self.st_tab = ttk.Frame(self.tabs, padding=10)
-        self.tabs.add(self.sp_tab, text="Setpoints")
-        self.tabs.add(self.ts_tab, text="Time switch")
-        self.tabs.add(self.st_tab, text="Room state")
-        for tab in (self.sp_tab, self.ts_tab, self.st_tab):
-            ttk.Label(tab, text="Loading…").grid(row=0, column=0)
-
-        self.pages = None
-        widget.run(lambda: self.gw.room_info(self.room_id)["pages"], self._on_pages)
-
-    def _alive(self):
-        return self.winfo_exists()
-
-    def _clear(self, tab):
-        for child in tab.winfo_children():
-            child.destroy()
-
-    def _on_pages(self, pages, err):
-        if not self._alive():
-            return
-        if err:
-            for tab in (self.sp_tab, self.ts_tab, self.st_tab):
-                self._clear(tab)
-                ttk.Label(tab, text=f"Could not load: {err}").grid(row=0, column=0)
-            return
-        self.pages = pages
-        self.load_setpoints()
-        self.load_schedule()
-        self.load_state()
-
-    # -- Setpoints tab --
-
-    def load_setpoints(self):
-        gw, page = self.gw, self.pages["Room setpoints"]
-
-        def fetch():
-            return [(dp, gw.number_form(dp), name) for name, dp, editable in gw.datapoints(page) if editable]
-
-        self.w.run(fetch, self._show_setpoints)
-
-    def _show_setpoints(self, items, err):
-        if not self._alive():
-            return
-        tab = self.sp_tab
-        self._clear(tab)
-        if err:
-            ttk.Label(tab, text=f"Could not load: {err}").grid(row=0, column=0)
-            return
-        self.sp_vars = []
-        for row, (dp, form, name) in enumerate(items):
-            fmt = f"%.{form['decimals']}f"
-            var = tk.StringVar(value=fmt % form["value"])
-            ttk.Label(tab, text=form["title"] or name).grid(row=row, column=0, sticky="w", pady=2)
-            ttk.Spinbox(tab, from_=form["min"], to=form["max"], increment=form["res"], format=fmt,
-                        textvariable=var, width=7, justify="right").grid(row=row, column=1, padx=8)
-            ttk.Label(tab, text=f"{form['unit']}   ({form['min']:g} … {form['max']:g})",
-                      foreground="#666").grid(row=row, column=2, sticky="w")
-            self.sp_vars.append((dp, var, form))
-        bar = ttk.Frame(tab)
-        bar.grid(row=len(items), column=0, columnspan=3, sticky="ew", pady=(10, 0))
-        self.sp_status = ttk.Label(bar, text="")
-        self.sp_status.pack(side="left")
-        ttk.Button(bar, text="Save", command=self.save_setpoints).pack(side="right")
-        ttk.Button(bar, text="Reload", command=self.load_setpoints).pack(side="right", padx=6)
-
-    def save_setpoints(self):
-        changes = []
-        for dp, var, form in self.sp_vars:
-            try:
-                value = float(var.get().replace(",", "."))
-            except ValueError:
-                self.sp_status.config(text=f"Not a number: {var.get()}", foreground=WARN)
-                return
-            if abs(value - form["value"]) > 1e-9:
-                changes.append((dp, value))
-        if not changes:
-            self.sp_status.config(text="Nothing changed", foreground="#666")
-            return
-        self.sp_status.config(text="Saving…", foreground="#666")
-        gw = self.gw
-
-        def done(_, err):
-            if not self._alive():
-                return
-            if err:
-                self.sp_status.config(text=f"Save failed: {err}", foreground=WARN)
-                return
-            self.load_setpoints()
-            self.w.refresh()
-
-        self.w.run(lambda: [gw.write(dp, v) for dp, v in changes], done)
-
-    # -- Time switch tab --
-
-    def load_schedule(self):
-        gw, page = self.gw, self.pages["Room time switch"]
-
-        def fetch():
-            dps = gw.datapoints(page)
-            return dps[0][1], gw.read_schedule(dps[0][1])
-
-        self.w.run(fetch, self._show_schedule)
-
-    def _show_schedule(self, result, err):
-        if not self._alive():
-            return
-        tab = self.ts_tab
-        self._clear(tab)
-        if err:
-            ttk.Label(tab, text=f"Could not load: {err}").grid(row=0, column=0)
-            return
-        self.ts_dp, sched = result
-        self.ts_modes = sched["modes"]
-        labels = [label for _, label in self.ts_modes]
-        nr_points = len(sched["points"][0])
-        ttk.Label(tab, text="Tick a switch point to use it; times are HH:MM.",
-                  foreground="#666").grid(row=0, column=0, columnspan=nr_points + 1, sticky="w", pady=(0, 6))
-        for p in range(nr_points):
-            ttk.Label(tab, text=f"Point {p + 1}").grid(row=1, column=p + 1, sticky="w")
-        self.ts_cells = []
-        for d, day in enumerate(sched["points"]):
-            ttk.Label(tab, text=sched["days"][d]).grid(row=d + 2, column=0, sticky="w", padx=(0, 8), pady=2)
-            cells = []
-            for p, (t, mode, on) in enumerate(day):
-                cell = ttk.Frame(tab)
-                cell.grid(row=d + 2, column=p + 1, padx=(0, 6))
-                on_var = tk.BooleanVar(value=on)
-                t_var = tk.StringVar(value=t)
-                m_var = tk.StringVar(value=dict(self.ts_modes).get(mode, labels[0]))
-                chk = ttk.Checkbutton(cell, variable=on_var)
-                ent = ttk.Entry(cell, textvariable=t_var, width=6)
-                cmb = ttk.Combobox(cell, textvariable=m_var, values=labels, width=10, state="readonly")
-                chk.pack(side="left")
-                ent.pack(side="left")
-                cmb.pack(side="left", padx=(2, 0))
-                chk.config(command=lambda e=ent, c=cmb, v=on_var: self._toggle_point(e, c, v))
-                self._toggle_point(ent, cmb, on_var)
-                cells.append((t_var, m_var, on_var, ent, cmb))
-            self.ts_cells.append(cells)
-
-        row = len(sched["points"]) + 2
-        copy = ttk.Frame(tab)
-        copy.grid(row=row, column=0, columnspan=nr_points + 1, sticky="w", pady=(10, 0))
-        ttk.Label(copy, text="Copy").pack(side="left")
-        self.ts_from = tk.StringVar(value=sched["days"][0])
-        ttk.Combobox(copy, textvariable=self.ts_from, values=sched["days"], width=11,
-                     state="readonly").pack(side="left", padx=4)
-        ttk.Label(copy, text="to").pack(side="left")
-        self.ts_copy_to = []
-        for name in sched["days"]:
-            v = tk.BooleanVar()
-            ttk.Checkbutton(copy, text=name[:3], variable=v).pack(side="left", padx=2)
-            self.ts_copy_to.append(v)
-        ttk.Button(copy, text="Copy", command=lambda: self._copy_day(sched["days"])).pack(side="left", padx=6)
-
-        bar = ttk.Frame(tab)
-        bar.grid(row=row + 1, column=0, columnspan=nr_points + 1, sticky="ew", pady=(10, 0))
-        self.ts_status = ttk.Label(bar, text="Changes are only sent when you press Save.", foreground="#666")
-        self.ts_status.pack(side="left")
-        ttk.Button(bar, text="Save", command=self.save_schedule).pack(side="right")
-        ttk.Button(bar, text="Reload", command=self.load_schedule).pack(side="right", padx=6)
-
-    @staticmethod
-    def _toggle_point(ent, cmb, on_var):
-        ent.config(state="normal" if on_var.get() else "disabled")
-        cmb.config(state="readonly" if on_var.get() else "disabled")
-
-    def _copy_day(self, days):
-        src = self.ts_cells[days.index(self.ts_from.get())]
-        for d, v in enumerate(self.ts_copy_to):
-            if not v.get() or self.ts_cells[d] is src:
-                continue
-            for (t, m, on, ent, cmb), (st, sm, son, _, _) in zip(self.ts_cells[d], src):
-                t.set(st.get())
-                m.set(sm.get())
-                on.set(son.get())
-                self._toggle_point(ent, cmb, on)
-            v.set(False)
-        self.ts_status.config(text="Copied – press Save to send.", foreground="#666")
-
-    def save_schedule(self):
-        by_label = {label: value for value, label in self.ts_modes}
-        points = [[(t.get(), by_label[m.get()], on.get()) for t, m, on, _, _ in day] for day in self.ts_cells]
-        try:
-            for day in points:
-                normalize_day(day)
-        except ValueError as e:
-            self.ts_status.config(text=str(e), foreground=WARN)
-            return
-        self.ts_status.config(text="Saving…", foreground="#666")
-        gw, dp = self.gw, self.ts_dp
-
-        def done(_, err):
-            if not self._alive():
-                return
-            if err:
-                self.ts_status.config(text=f"Save failed: {err}", foreground=WARN)
-                return
-            self.load_schedule()
-
-        self.w.run(lambda: gw.write_schedule(dp, points), done)
-
-    # -- Room state tab --
-
-    def load_state(self):
-        gw, page = self.gw, self.pages["Room state"]
-        self.w.run(lambda: [(name, gw.read_text(dp)) for name, dp, _ in gw.datapoints(page)], self._show_state)
-
-    def _show_state(self, rows, err):
-        if not self._alive():
-            return
-        tab = self.st_tab
-        self._clear(tab)
-        if err:
-            ttk.Label(tab, text=f"Could not load: {err}").grid(row=0, column=0)
-        else:
-            for r, (name, (value, unit)) in enumerate(rows):
-                ttk.Label(tab, text=name).grid(row=r, column=0, sticky="w", pady=2)
-                ttk.Label(tab, text=f"{value} {unit}".strip(), font=("Segoe UI Semibold", 9)).grid(
-                    row=r, column=1, sticky="e", padx=(16, 0))
-            ttk.Label(tab, text="updated " + time.strftime("%H:%M:%S"), foreground="#666").grid(
-                row=len(rows), column=0, columnspan=2, sticky="w", pady=(10, 0))
-        self.after(self.STATE_REFRESH_MS, self.load_state)
+        value, self.pending_setpoint = self.pending_setpoint, None
+        if value is not None:
+            self._call("set_temperature", temperature=value)
 
 
 if __name__ == "__main__":
